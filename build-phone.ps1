@@ -21,7 +21,7 @@ Run "$tools\aapt2.exe" @("link","-I",$jar,"-o","$work\base.apk","--manifest","$P
 $src+=Join-Path $work "gen\local\qingdi\app\R.java"
 Run "javac" (@("--release","11","-encoding","UTF-8","-classpath",$jar,"-d","$work\obj")+$src)
 Run "jar" @("cf","$work\code.jar","-C","$work\obj",".")
-Run "java" @("-cp","$tools\lib\d8.jar","com.android.tools.r8.D8","--release","--min-api","30","--lib",$jar,"--output","$work\dex","$work\code.jar")
+Run "java" @("-cp","$tools\lib\d8.jar","com.android.tools.r8.D8","--release","--min-api","31","--lib",$jar,"--output","$work\dex","$work\code.jar")
 Run "jar" @("uf","$work\base.apk","-C","$work\dex","classes.dex")
 Run "$tools\zipalign.exe" @("-f","4","$work\base.apk","$work\aligned.apk")
 $key=Join-Path $keydir 'qingdi.p12'

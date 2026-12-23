@@ -6,7 +6,6 @@ import java.security.*;
 import java.util.Base64;
 
 final class Wire {
-    static final int PORT = 41826;
     static String line(InputStream in) throws IOException {
         StringBuilder s = new StringBuilder();
         while (s.length() < 256) {
@@ -17,11 +16,6 @@ final class Wire {
             s.append((char)b);
         }
         throw new IOException("Invalid header");
-    }
-
-    static void send(OutputStream out, String s) throws IOException {
-        out.write((s + "\n").getBytes(StandardCharsets.US_ASCII));
-        out.flush();
     }
 
     static String name(String value) {
@@ -42,16 +36,5 @@ final class Wire {
 
     static boolean same(String a, String b) {
         return MessageDigest.isEqual(a.getBytes(StandardCharsets.US_ASCII),b.getBytes(StandardCharsets.US_ASCII));
-    }
-
-    static void copy(InputStream in, OutputStream out, long size) throws IOException {
-        byte[] buf = new byte[65536];
-        while (size > 0) {
-            int n = in.read(buf, 0, (int)Math.min(size, buf.length));
-            if (n <= 0) throw new EOFException();
-            out.write(buf, 0, n);
-            size -= n;
-        }
-        out.flush();
     }
 }

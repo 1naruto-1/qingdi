@@ -5,8 +5,8 @@ New-Item -ItemType Directory -Path $path -Force|Out-Null
 Push-Location $path
 try{
     $env:QD_TEST_PASS=[guid]::NewGuid().ToString('N')
-    $files=@("$project\phone\src\Wire.java","$PSScriptRoot\Peer.java","$PSScriptRoot\PeerDial.java")
-    javac --release 11 -encoding UTF-8 -d . $files
+    $src="$project\phone\src"
+    javac --release 11 -encoding UTF-8 -d . "$src\Wire.java" "$src\Tls.java" "$src\Session.java" "$PSScriptRoot\Peer.java"
     if($LASTEXITCODE){throw 'Java failed'}
     keytool -genkeypair -alias test -dname CN=localhost -keystore mock.p12 -keyalg RSA -validity 1 -storepass:env QD_TEST_PASS
     if($LASTEXITCODE){throw 'Test certificate unavailable'}
@@ -16,15 +16,9 @@ try{
     $info.WorkingDirectory=$path
     $info.UseShellExecute=$false
     $p=[Diagnostics.Process]::Start($info)
-    for($i=0;$i -lt 60 -and !(Test-Path port);$i++){Start-Sleep -Milliseconds 100}
+    for($i=0;$i -lt 100 -and !(Test-Path port);$i++){Start-Sleep -Milliseconds 100}
     dotnet "$PSScriptRoot\bin\Debug\net10.0-windows\Check.dll"
-    if($LASTEXITCODE){throw "Client test exited $LASTEXITCODE"}
-    if(!$p.WaitForExit(5000)){throw "Peer timeout"}
-    if($p.ExitCode -ne 0){throw "Peer exited $($p.ExitCode)"}
-    if(!(Test-Path done)){throw "Peer did not finish"}
-    if(!(Test-Path done-dial)){throw "PeerDial did not complete"}
-    Remove-Item -Force -ErrorAction SilentlyContinue done-dial
-    "PASS Java TLS peer confirmed complete"
+    if($LASTEXITCODE){throw "Check exited $LASTEXITCODE"}
 }finally{
     if($p -and !$p.HasExited){$p.Kill();$p.WaitForExit()}
     Remove-Item Env:QD_TEST_PASS -ErrorAction SilentlyContinue

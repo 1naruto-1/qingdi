@@ -1,6 +1,6 @@
 using System;
-using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -13,9 +13,8 @@ using System.Threading.Tasks;
 
 namespace QingDi;
 
-record Identity(string Address,string Fingerprint,string Token);
-record Item(long Id,bool Image,string Name,byte[] Thumb);
-record Request(Item Item,bool Copy,uint Clipboard);
+record Identity(string Fingerprint,string Token);
+record Item(long Id,bool Image,string Name,long Size,IPEndPoint[] Lan,byte[] Thumb);
 
 static class Local {
     public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"QingDi");
@@ -36,19 +35,16 @@ static class Local {
         var b=ip.GetAddressBytes();
         return IPAddress.IsLoopback(ip) || (b.Length==4 && (b[0]==10 || b[0]==192&&b[1]==168 || b[0]==172&&b[1]>=16&&b[1]<32));
     }
-    public static string FileLabel(string name,bool image) {
+    public static string FileLabel(string name) {
         foreach(char c in Path.GetInvalidFileNameChars()) name=name.Replace(c,'_');
         name=name.Replace("\u202e","").Replace("\u202d","").Trim(' ','.');
         if(string.IsNullOrWhiteSpace(name)) name="file";
         if(name.Length>148) name=name[..104]+name[^40..];
-        string ext=Path.GetExtension(name).ToLowerInvariant();
-        if(ext is not (".png" or ".jpg" or ".jpeg" or ".heif" or ".heic" or ".webp" or ".gif" or ".bmp" or ".avif")
-             && (image || ext is not (".pdf" or ".txt" or ".xlsx" or ".docx" or ".pptx" or ".zip" or ".7z" or ".mp4" or ".webm" or ".mp3" or ".wav" or ".m4a"))) name+=".download";
         return name;
     }
-    public static string Finish(string temp,string name,bool image) {
+    public static string Finish(string temp,string name) {
         string dir=Path.GetDirectoryName(temp)!;
-        name=FileLabel(name,image);
+        name=FileLabel(name);
         string stem=Path.GetFileNameWithoutExtension(name), ext=Path.GetExtension(name);
         if(System.Text.RegularExpressions.Regex.IsMatch(stem,@"^(CON|NUL|AUX|PRN|COM[0-9]|LPT[0-9])($|[. ])",System.Text.RegularExpressions.RegexOptions.IgnoreCase))
             stem="_"+stem;
@@ -58,215 +54,176 @@ static class Local {
         }
         throw new IOException();
     }
+    public static string Size(long bytes)=>bytes<1048576?$"{Math.Max(1,bytes/1024)} KB":$"{bytes/1048576.0:F1} MB";
+    public static string Downloads=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads","轻递");
 }
 
-sealed class Link : IDisposable {
-    readonly Action<string,bool> state;
-    readonly Action<Item> arrived;
-    readonly Action<Request,byte[]?,string> finished;
+sealed class Download {
+    readonly Stream file;
     readonly Action<string> progress;
-    readonly CancellationTokenSource stop = new();
-    readonly IPAddress ip;
-    readonly object gate = new();
-    Identity? peer;
-    Request? request;
-    volatile TcpClient? connection;
-    TcpListener? listener;
-    readonly bool passive;
+    readonly TaskCompletionSource done=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    long total=-1,got;
+    public Download(Stream file,Action<string> progress){this.file=file;this.progress=progress;}
+    public Task Done=>done.Task;
+    public long Got=>got;
+    public void Begin(long size){total=size;if(size==0)done.TrySetResult();}
+    public void Add(byte[] part) {
+        if(done.Task.IsCompleted)return;
+        if(got+part.Length>total){Fail("传输数据异常");return;}
+        file.Write(part);
+        got+=part.Length;
+        progress($"{got*100/total}%  ·  {Local.Size(total)}");
+        if(got==total)done.TrySetResult();
+    }
+    public void Fail(string reason)=>done.TrySetException(new IOException(reason));
+}
+
+sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state,Func<string,Task<bool>> confirm,Action<Item> arrived) {
+    readonly SemaphoreSlim fetching=new(1,1);
+    volatile SslStream? channel;
+    volatile Download? current;
     long cursor;
-    readonly int port;
-    readonly Action<Identity> save;
-    readonly string directory;
-    public Link(IPAddress ip,Identity? peer,Action<string,bool> state,Action<Item> arrived,
-        Action<Request,byte[]?,string> finished,Action<string> progress,long cursor=0,
-        int port=41826,Action<Identity>? save=null,string? directory=null,bool passive=false) {
-        this.ip=ip;this.peer=peer;this.state=state;this.arrived=arrived;
-        this.finished=finished;this.progress=progress;this.cursor=cursor;this.port=port;this.save=save??Local.Save;
-        this.directory=directory??Downloads;this.passive=passive;
-    }
-    public void Start() => Task.Run(Run);
-    public void Fetch(Request req) {
-        lock(gate) request=req;
-    }
-    public void Dispose() {
-        lock(gate) stop.Cancel();
-        connection?.Dispose();
-        try { listener?.Stop(); } catch {}
-    }
-    void End(Request req,byte[]? image,string message) {
-        lock(gate) request=null;
-        finished(req,image,message);
-    }
+    Identity? peer=peer;
+    public bool Paired=>peer!=null;
+    public void Forget(){peer=null;cursor=0;channel?.Dispose();}
 
-    void Run() {
-        if (passive) { RunListener(); return; }
-        while(!stop.IsCancellationRequested) {
-            string reason;
-            bool retry=peer!=null;
-            try { ConnectOnce(); return; }
-            catch(AuthenticationException) {reason="证书不匹配或握手失败，请核对手机地址";retry=false;}
-            catch(UnauthorizedAccessException) {reason="手机未授权，请在手机上开启配对";retry=false;}
-            catch(CryptographicException) {reason="配对信息保存失败";retry=false;}
-            catch(Exception) {reason="暂时连不上，请检查地址和手机服务";}
-            if(stop.IsCancellationRequested) break;
-            Request? req;
-            lock(gate) req=request;
-            if(req!=null)End(req,null,"传输中断，请重试");
-            state(reason+(retry?" · 正在重连":""),false);
-            if(!retry || stop.Token.WaitHandle.WaitOne(3000)) return;
-        }
-    }
-
-    void ConnectOnce() {
-        using var tcp=new TcpClient {NoDelay=true,ReceiveTimeout=12000,SendTimeout=6000};
-        connection=tcp;
-        try {
-            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            deadline.CancelAfter(5500);
-            tcp.ConnectAsync(ip,port,deadline.Token).AsTask().GetAwaiter().GetResult();
-            Session(tcp);
-        } finally {
-            if(ReferenceEquals(connection,tcp))connection=null;
-        }
-    }
-
-    void RunListener() {
-        var host=new TcpListener(IPAddress.Any,port);
-        listener=host;
-        try {
-            host.Start(4);
-            state("监听已开启 · 请在手机点「手机主动连电脑」",false);
-            while(!stop.IsCancellationRequested) {
-                TcpClient tcp;
-                try { tcp=host.AcceptTcpClient(); }
-                catch when(stop.IsCancellationRequested || !host.Server.IsBound) { break; }
-                tcp.NoDelay=true;tcp.ReceiveTimeout=12000;tcp.SendTimeout=6000;
-                if(tcp.Client.RemoteEndPoint is IPEndPoint remote && !Local.IsPrivate(remote.Address)) {
-                    tcp.Dispose();continue;
-                }
-                connection=tcp;
-                string why="与手机的连接已断开 · 等待手机重连";
-                try { Session(tcp); }
-                catch(AuthenticationException) {why="证书不匹配或握手失败，请核对手机地址";}
-                catch(UnauthorizedAccessException) {why="手机未授权或配对未完成 · 等待重试";}
-                catch(CryptographicException) {why="配对记录保存失败";}
-                catch(Exception ex) {why="连接中断 · "+ex.GetType().Name;}
-                finally {
-                    if(ReferenceEquals(connection,tcp))connection=null;
-                    try{tcp.Dispose();}catch{}
-                }
-                Request? req;
-                lock(gate) req=request;
-                if(req!=null)End(req,null,"传输中断，请重试");
-                if(!stop.IsCancellationRequested)state(why,false);
-            }
-        } catch(Exception ex) {
-            if(!stop.IsCancellationRequested)state("监听启动失败："+ex.Message,false);
-        }
-    }
-
-    static string Read(Stream stream) {
+    static async Task<string> Read(Stream s,CancellationToken stop) {
         var b=new StringBuilder();
-        while(b.Length<1024) {
-            int n=stream.ReadByte();
-            if(n==10)return b.ToString();
-            if(n<32 || n>126)throw new InvalidDataException();
-            b.Append((char)n);
+        var one=new byte[1];
+        while(b.Length<2048) {
+            await s.ReadExactlyAsync(one,stop);
+            if(one[0]==10)return b.ToString();
+            if(one[0]<32||one[0]>126)break;
+            b.Append((char)one[0]);
         }
         throw new InvalidDataException();
     }
-    static void Write(Stream stream,string msg) {
-        stream.Write(Encoding.ASCII.GetBytes(msg+"\n"));
-        stream.Flush();
+    static async Task<byte[]> Bytes(Stream s,int length,int limit,CancellationToken stop) {
+        if(length<0||length>limit)throw new InvalidDataException();
+        var data=new byte[length];
+        await s.ReadExactlyAsync(data,stop);
+        return data;
     }
-    void Session(TcpClient tcp) {
-        string peerLabel=(tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString()??ip.ToString();
+    static ValueTask Write(Stream s,string line,CancellationToken stop)=>s.WriteAsync(Encoding.ASCII.GetBytes(line+"\n"),stop);
+
+    async Task<(SslStream,byte[])> Secure(Stream raw,CancellationToken stop) {
         byte[] cert=[];
-        using var tls=new SslStream(tcp.GetStream(),false,(_,remote,_,_)=>{
-            if(remote==null)return false;
-            cert=remote.GetRawCertData();
-            return peer==null || peer.Fingerprint==Convert.ToHexString(SHA256.HashData(cert));
+        var known=peer;
+        var tls=new SslStream(raw,false,(_,remote,_,_)=>{
+            cert=remote?.GetRawCertData()??[];
+            return cert.Length>0&&(known==null||known.Fingerprint==Convert.ToHexString(SHA256.HashData(cert)));
         });
-        tls.AuthenticateAsClient(new SslClientAuthenticationOptions {
-            TargetHost=ip.ToString(),EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,
-            AllowTlsResume=false,AllowRenegotiation=false
-        });
-        if(cert.Length==0)throw new AuthenticationException();
-        var key=peer?.Token??Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-        if(peer==null) {
-            byte[] data=[..cert,..Encoding.ASCII.GetBytes(key)];
-            string code=Convert.ToHexString(SHA256.HashData(data))[..12];
-            state($"请在手机核对并同意   {code[..4]}  {code[4..8]}  {code[8..]}",false);
-            tls.ReadTimeout=70000;
-            Write(tls,"PAIR "+key);
-        } else Write(tls,"AUTH "+key);
-        if(Read(tls)!="OK") throw new UnauthorizedAccessException();
-        var updated=new Identity(ip.ToString(),Convert.ToHexString(SHA256.HashData(cert)),key);
-        lock(gate) {
-            if(stop.IsCancellationRequested)return;
-            if(updated!=peer)save(updated);
-            peer=updated;
-        }
-        tls.ReadTimeout=22000;
-        state("已连接  ·  "+peerLabel+"  ·  加密直传",true);
-        while(!stop.IsCancellationRequested) {
-            Request? req;
-            lock(gate) req=request;
-            if(req!=null) { Download(tls,req);continue; }
-            Write(tls,"NEXT "+cursor);
-            string msg=Read(tls);
-            if(msg=="NONE")continue;
-            var p=msg.Split(' ');
-            if(p.Length!=5 || p[0]!="ITEM" || !long.TryParse(p[1],out long id) || id<=cursor ||
-                !int.TryParse(p[4],out int len) || len<0 || len>262144)throw new InvalidDataException();
-            var thumb=new byte[len];
-            tls.ReadExactly(thumb);
-            var item=new Item(id,p[2]=="I",Encoding.UTF8.GetString(Convert.FromBase64String(p[3])),thumb);
-            cursor=id;
-            arrived(item);
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(stop);
+        limit.CancelAfter(15000);
+        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
+            TargetHost="QingDi",EnabledSslProtocols=SslProtocols.Tls12|SslProtocols.Tls13,AllowRenegotiation=false
+        },limit.Token);
+        return (tls,cert);
+    }
+
+    public async Task Run(Stream raw,CancellationToken stop) {
+        SslStream? tls=null;
+        try {
+            (tls,var cert)=await Secure(raw,stop);
+            if(peer!=null) {
+                await Write(tls,"AUTH "+peer.Token,stop);
+                if(await Read(tls,stop)!="OK")await Pair(tls,cert,stop);
+            } else await Pair(tls,cert,stop);
+            channel?.Dispose();
+            channel=tls;
+            state("已连接",true);
+            await Write(tls,"FROM "+cursor,stop);
+            await Pump(tls,()=>current,stop);
+        } catch(AuthenticationException) {state("拒绝了一台未配对的手机",channel!=null);}
+        catch(UnauthorizedAccessException) {state("配对未完成",channel!=null);}
+        catch(Exception) {}
+        finally {
+            tls?.Dispose();
+            if(channel==tls) {
+                channel=null;
+                current?.Fail("连接中断，请重试");
+                if(tls!=null)state("等待手机",false);
+            }
         }
     }
 
-    public static string Downloads => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads","轻递");
+    async Task Pair(SslStream tls,byte[] cert,CancellationToken stop) {
+        string token=Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        byte[] proof=[..cert,..Encoding.ASCII.GetBytes(token)];
+        string code=Convert.ToHexString(SHA256.HashData(proof))[..12];
+        await Write(tls,"PAIR "+token,stop);
+        var reply=Read(tls,stop);
+        var accepted=confirm($"{code[..4]}  {code[4..8]}  {code[8..]}");
+        if(await Task.WhenAny(reply,accepted)==reply&&(!reply.IsCompletedSuccessfully||reply.Result!="OK")
+            ||!await accepted||await reply!="OK")throw new UnauthorizedAccessException();
+        peer=new Identity(Convert.ToHexString(SHA256.HashData(cert)),token);
+        save(peer);
+    }
 
-    void Download(Stream tls,Request req) {
-        Write(tls,(req.Copy?"COPY ":"SAVE ")+req.Item.Id);
-        string header=Read(tls);
-        if(header.StartsWith("ERR ")) {
-            End(req,null,header switch {"ERR IMAGE"=>"无法转换，请下载原图","ERR SIZE"=>"大小未知或文件过大",_=>"文件已过期或无法访问"});
-            return;
+    async Task Pump(Stream tls,Func<Download?> target,CancellationToken stop) {
+        while(true) {
+            var p=(await Read(tls,stop)).Split(' ');
+            switch(p[0]) {
+                case "ITEM":
+                    long id=long.Parse(p[1]);
+                    var lan=p[5].Split(',').Select(x=>IPEndPoint.TryParse(x,out var ip)&&Local.IsPrivate(ip.Address)?ip:null).OfType<IPEndPoint>().ToArray();
+                    var thumb=await Bytes(tls,int.Parse(p[6]),262144,stop);
+                    if(id<=cursor)break;
+                    cursor=id;
+                    arrived(new Item(id,p[2]=="I",Encoding.UTF8.GetString(Convert.FromBase64String(p[3])),long.Parse(p[4]),lan,thumb));
+                    break;
+                case "DATA":target()?.Begin(long.Parse(p[1]));break;
+                case "PART":
+                    var part=await Bytes(tls,int.Parse(p[1]),16384,stop);
+                    target()?.Add(part);
+                    break;
+                case "ERR":target()?.Fail(p[1] switch {"GONE"=>"文件已不在手机上","SIZE"=>"无法读取文件大小",_=>"手机读取文件失败"});break;
+                default:throw new InvalidDataException();
+            }
+            if(target() is {Done.IsCompleted:true}&&tls!=channel)return;
         }
-        if(!header.StartsWith("DATA ") || !long.TryParse(header[5..],out long total) ||
-            total<0 || total>(req.Copy?67108864L:2147483648L))throw new InvalidDataException();
-        string? temp=null;
-        byte[]? image=null;
+    }
+
+    public async Task Fetch(Item item,bool copy,Stream file,Action<string> progress,CancellationToken stop) {
+        await fetching.WaitAsync(stop);
         try {
-            if(req.Copy)image=new byte[(int)total];
-            else {
-                Directory.CreateDirectory(directory);
-                temp=Path.Combine(directory,Guid.NewGuid().ToString("N")+".part");
+            string request=(copy?"COPY ":"SAVE ")+item.Id;
+            foreach(var ip in item.Lan)
+                if(await Direct(ip,request,file,progress,stop))return;
+            var tls=channel??throw new IOException("手机未连接");
+            var job=current=new Download(file,progress);
+            await Write(tls,request,stop);
+            for(long before=-1;!job.Done.IsCompleted;) {
+                await Task.WhenAny(job.Done,Task.Delay(20000,stop));
+                if(!job.Done.IsCompleted&&job.Got==before){job.Fail("传输超时，请重试");tls.Dispose();}
+                before=job.Got;
             }
-            using(var file=temp==null?null:new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-                byte[] buf=new byte[65536];
-                long n=0;
-                var watch=Stopwatch.StartNew();
-                while(n<total) {
-                    int got=tls.Read(buf,0,(int)Math.Min(buf.Length,total-n));
-                    if(got==0) throw new EndOfStreamException();
-                    if(image!=null)Buffer.BlockCopy(buf,0,image,(int)n,got);else file!.Write(buf,0,got);
-                    n+=got;
-                    if(watch.ElapsedMilliseconds>=200) {
-                        progress($"{(req.Copy?"接收图片":"下载中")}  {n*100/total}%  ·  {total/1048576.0:F1} MB");
-                        watch.Restart();
-                    }
-                }
+            await job.Done;
+        } finally {current=null;fetching.Release();}
+    }
+
+    async Task<bool> Direct(IPEndPoint ip,string request,Stream file,Action<string> progress,CancellationToken stop) {
+        var known=peer;
+        if(known==null)return false;
+        using var tcp=new TcpClient{NoDelay=true};
+        using var limit=CancellationTokenSource.CreateLinkedTokenSource(stop);
+        try {
+            limit.CancelAfter(500);
+            await tcp.ConnectAsync(ip,limit.Token);
+            limit.CancelAfter(20000);
+            var (tls,_)=await Secure(tcp.GetStream(),limit.Token);
+            using(tls) {
+                await Write(tls,"AUTH "+known.Token,limit.Token);
+                if(await Read(tls,limit.Token)!="OK")return false;
+                var job=new Download(file,s=>{limit.CancelAfter(20000);progress(s);});
+                await Write(tls,request,limit.Token);
+                await Pump(tls,()=>job,limit.Token);
+                await job.Done;
+                return true;
             }
-            if(temp!=null){
-                if(!req.Item.Image && OperatingSystem.IsWindows()) File.WriteAllText(temp+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n");
-                Local.Finish(temp,req.Item.Name,req.Item.Image);
-                temp=null;
-            }
-            End(req,image,"已保存到 下载 / 轻递");
-        } finally { if(temp!=null)File.Delete(temp); }
+        } catch(Exception) when(!stop.IsCancellationRequested) {
+            file.SetLength(0);
+            return false;
+        }
     }
 }

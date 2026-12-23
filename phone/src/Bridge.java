@@ -1,250 +1,232 @@
 package local.qingdi.app;
 
 import android.app.*;
+import android.bluetooth.*;
 import android.content.*;
 import android.net.Uri;
 import android.os.*;
 import android.security.keystore.*;
 import java.io.*;
-import java.math.BigInteger;
 import java.net.*;
 import java.security.*;
+import java.security.spec.ECGenParameterSpec;
 import java.util.*;
 import java.util.concurrent.*;
 import javax.net.ssl.*;
 import javax.security.auth.x500.X500Principal;
 
-public final class Bridge extends Service {
+public final class Bridge extends Service implements Session.Host {
+    static final UUID SERVICE = UUID.fromString("7a1c5b52-6d0e-4d5e-9b1a-51d1c0de4182");
     static volatile Bridge live;
-    static volatile String status = "尚未开启";
-    static volatile boolean visible;
-    static final String CHANNEL = "connection";
-    private final ExecutorService workers = new ThreadPoolExecutor(0,4,20,TimeUnit.SECONDS,new SynchronousQueue<>());
-    private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
-    private volatile boolean closed;
-    private volatile SSLServerSocket server;
-    private volatile Socket current;
+    private static final String CHANNEL = "connection";
+    private static volatile int port;
+    private final Set<Closeable> links = ConcurrentHashMap.newKeySet();
     private SharedPreferences prefs;
     private Library library;
     private PowerManager.WakeLock wake;
     private byte[] certificate;
     private SSLContext tls;
-    private volatile boolean dialLoopOn;
-    private volatile String dialTarget = "";
-    private volatile String pin;
+    private volatile boolean closed, online;
+    private volatile ServerSocket server;
+    private boolean rung;
     private long pairingUntil;
-    private String candidate;
-    private String approved;
-    private volatile String mediaStatus = "等待新图片";
+    private String candidate, approved, pin;
+
+    private final BroadcastReceiver awake = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) { ring(); }
+    };
+
+    static String target(Context c) { return c.getSharedPreferences("private",MODE_PRIVATE).getString("mac",null); }
 
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public void onCreate() {
         super.onCreate();
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.createNotificationChannel(new NotificationChannel(CHANNEL,"轻递连接",NotificationManager.IMPORTANCE_LOW));
-        PendingIntent tap = PendingIntent.getActivity(this,0,new Intent(this,Home.class),PendingIntent.FLAG_IMMUTABLE);
-        PendingIntent stop = PendingIntent.getService(this,1,new Intent(this,Bridge.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
-        startForeground(12,new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.mark)
-            .setContentTitle("轻递正在运行").setContentText("只提醒新内容，点按查看连接").setContentIntent(tap)
-            .setOngoing(true).addAction(new Notification.Action.Builder(null,"停止",stop).build()).build());
         prefs = getSharedPreferences("private",MODE_PRIVATE);
-        library = new Library(this, note -> mediaStatus = note);
-        try {
-            PowerManager pm = getSystemService(PowerManager.class);
-            if (pm != null) { wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qingdi:bridge"); wake.acquire(); }
-        } catch (RuntimeException ignored) {}
+        getSystemService(NotificationManager.class).createNotificationChannel(
+            new NotificationChannel(CHANNEL,"轻递连接",NotificationManager.IMPORTANCE_LOW));
+        startForeground(12,notice());
+        wake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"qingdi:transfer");
+        library = new Library(this,this::ring);
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        registerReceiver(awake,filter);
         live = this;
-        dialTarget = prefs.getString("pcip","");
-        dialLoopOn = prefs.getBoolean("dial",false);
-        status = "正在启动…";
-        new Thread(this::listen,"QingDi-TLS").start();
-        new Thread(this::dialLoop,"QingDi-Dial").start();
+        new Thread(this::dial,"QingDi-Bluetooth").start();
+        new Thread(this::listen,"QingDi-Lan").start();
+    }
+
+    private Notification notice() {
+        PendingIntent open = PendingIntent.getActivity(this,0,new Intent(this,Home.class),PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getService(this,1,new Intent(this,Bridge.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this,CHANNEL).setSmallIcon(R.drawable.mark)
+            .setContentTitle(online ? "已连接 "+computer() : "等待电脑").setContentIntent(open).setOngoing(true)
+            .addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
     }
 
     @Override public int onStartCommand(Intent i, int flags, int id) {
-        if (i != null && "stop".equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
-        if (i != null && "share".equals(i.getAction()) && i.getData() != null) library.share(i.getData());
-        if (i != null && ("pair".equals(i.getAction())||"share".equals(i.getAction()))) enablePair();
-        return START_NOT_STICKY;
+        String action = i == null ? null : i.getAction();
+        if ("stop".equals(action)) { stopSelf(); return START_NOT_STICKY; }
+        if ("share".equals(action)) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = i.getClipData();
+            for (int n = 0; clip != null && n < clip.getItemCount(); n++) uris.add(clip.getItemAt(n).getUri());
+            library.share(uris);
+        }
+        return START_STICKY;
     }
 
+    String computer() { return prefs.getString("pc","电脑"); }
+    boolean online() { return online; }
     boolean paired() { return prefs.contains("peer"); }
-    boolean online() { return current != null; }
-    String watchState() { return mediaStatus; }
-    synchronized int seconds() { return (int)Math.max(0,(pairingUntil - SystemClock.elapsedRealtime()+999)/1000); }
-    synchronized void enablePair() {
-        if (!paired()) pairingUntil = SystemClock.elapsedRealtime()+150000;
-    }
+    synchronized boolean pairing() { return !paired() && target(this) != null && SystemClock.elapsedRealtime() < pairingUntil; }
     synchronized String code() { return pin; }
 
-    synchronized void decide(String shown, boolean accept) {
-        if (shown == null || !shown.equals(pin) || candidate == null) return;
-        if (accept && visible && seconds()>0 && !closed) {
-            approved = candidate;
-            pairingUntil = 0;
-        }
-        pin = candidate = null;
-        notifyAll();
+    synchronized void choose(String mac, String name) {
+        forget();
+        prefs.edit().putString("mac",mac).putString("pc",name).commit();
+        pairingUntil = SystemClock.elapsedRealtime()+150000;
+        ring();
     }
 
     synchronized void forget() {
         pairingUntil = 0;
         pin = candidate = approved = null;
-        prefs.edit().remove("peer").commit();
-        for (Socket s : sockets) close(s);
+        prefs.edit().remove("peer").remove("mac").remove("pc").commit();
+        for (Closeable link : links) close(link);
         notifyAll();
     }
 
-    private synchronized boolean authenticate(String command) throws Exception {
+    synchronized void decide(boolean accept) {
+        if (accept) approved = candidate;
+        pin = candidate = null;
+        notifyAll();
+    }
+
+    synchronized void ring() { rung = true; notifyAll(); }
+
+    @Override public synchronized boolean authorize(String command) throws Exception {
         if (!command.matches("(PAIR|AUTH) [A-F0-9]{64}")) return false;
-        String token = command.substring(5);
-        String proof = Wire.hash(new byte[0], token);
-        if (command.startsWith("AUTH ")) return Wire.same(proof,prefs.getString("peer",""));
-        if (closed || paired() || seconds()==0 || candidate != null || approved != null) return false;
+        String token = command.substring(5), proof = Wire.hash(new byte[0],token);
+        if (command.startsWith("AUTH")) return Wire.same(proof,prefs.getString("peer",""));
+        long end = Math.min(pairingUntil,SystemClock.elapsedRealtime()+60000);
+        if (paired() || candidate != null) return false;
         candidate = proof;
         pin = Wire.hash(certificate,token).substring(0,12);
-        long end = Math.min(pairingUntil,SystemClock.elapsedRealtime()+60000);
         try {
-            while (!closed && proof.equals(candidate)) {
-                long left = end-SystemClock.elapsedRealtime();
-                if (left<=0) break;
-                wait(left);
-            }
-            if (closed || !proof.equals(approved)) return false;
-            return prefs.edit().putString("peer",proof).commit();
+            for (long left; !closed && proof.equals(candidate) && (left = end-SystemClock.elapsedRealtime()) > 0;) wait(left);
+            return proof.equals(approved) && prefs.edit().putString("peer",proof).commit();
         } finally {
-            if (proof.equals(candidate)) pin = candidate = null;
-            if (proof.equals(approved)) approved = null;
+            pin = candidate = approved = null;
         }
+    }
+
+    @Override public void follow(Session session, long after) {
+        online = true;
+        getSystemService(NotificationManager.class).notify(12,notice());
+        library.follow(session,after);
+    }
+
+    @Override public void fetch(Session session, long id, boolean copy) throws IOException {
+        wake.acquire(1800000);
+        try { library.fetch(session,id,copy); }
+        finally { wake.release(); }
     }
 
     private synchronized SSLContext identity() throws Exception {
         if (tls != null) return tls;
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        String alias = "qingdi-server";
+        String alias = "qingdi";
         if (!store.containsAlias(alias)) {
-            KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA,"AndroidKeyStore");
+            store.deleteEntry("qingdi-server");
+            KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC,"AndroidKeyStore");
             g.initialize(new KeyGenParameterSpec.Builder(alias,KeyProperties.PURPOSE_SIGN)
-                .setKeySize(2048).setCertificateSubject(new X500Principal("CN=QingDi"))
-                .setCertificateSerialNumber(BigInteger.ONE)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_NONE,KeyProperties.DIGEST_SHA256)
+                .setCertificateSubject(new X500Principal("CN=QingDi"))
                 .setCertificateNotBefore(new Date(1577836800000L)).setCertificateNotAfter(new Date(2524608000000L))
-                .setDigests(KeyProperties.DIGEST_SHA256,KeyProperties.DIGEST_SHA384,KeyProperties.DIGEST_SHA512)
-                .setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PKCS1,KeyProperties.SIGNATURE_PADDING_RSA_PSS)
                 .build());
             g.generateKeyPair();
         }
         certificate = store.getCertificate(alias).getEncoded();
-        KeyManagerFactory km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        km.init(store,null);
-        SSLContext tls = SSLContext.getInstance("TLS");
-        tls.init(km.getKeyManagers(),null,null);
-        this.tls = tls;
-        return tls;
+        KeyManagerFactory keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(store,null);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(keys.getKeyManagers(),null,null);
+        return tls = context;
     }
 
-    static boolean validIpv4(String ip) {
-        if (ip == null || !ip.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
-        for (String part : ip.split("\\.")) {
-            if (Integer.parseInt(part) > 255) return false;
-        }
-        return true;
+    private void serve(Closeable link, InputStream in, OutputStream out) throws Exception {
+        links.add(link);
+        try { new Session(identity(),link,in,out,this).run(); }
+        finally { links.remove(link); }
     }
 
-    synchronized void requestDial(String ip) {
-        if (!validIpv4(ip)) return;
-        dialTarget = ip;
-        dialLoopOn = true;
-        prefs.edit().putString("pcip",ip).putBoolean("dial",true).apply();
-        if (!paired()) pairingUntil = SystemClock.elapsedRealtime()+150000;
-        notifyAll();
-    }
-
-    private void dialLoop() {
+    private void dial() {
+        long delay = 3000;
         while (!closed) {
-            String target = dialLoopOn ? dialTarget : "";
-            if (target.isEmpty() || current != null || (!paired() && seconds() <= 0)) {
-                try { Thread.sleep(1800); } catch(InterruptedException ignored) { return; }
-                continue;
+            String mac = target(this);
+            BluetoothAdapter adapter = getSystemService(BluetoothManager.class).getAdapter();
+            if ((paired() || pairing()) && adapter.isEnabled()) {
+                try (BluetoothSocket s = adapter.getRemoteDevice(mac).createInsecureRfcommSocketToServiceRecord(SERVICE)) {
+                    s.connect();
+                    serve(s,s.getInputStream(),s.getOutputStream());
+                } catch (Exception ignored) {}
             }
-            try {
-                SSLContext ctx = identity();
-                SSLSocket s = (SSLSocket)ctx.getSocketFactory().createSocket();
-                s.setUseClientMode(false);
-                s.connect(new InetSocketAddress(target,Wire.PORT),2600);
-                handle(s);
-            } catch (Exception ignored) {
-                try { Thread.sleep(3000); } catch(InterruptedException interrupted) { return; }
+            if (online) {
+                online = false;
+                delay = 3000;
+                if (!closed) getSystemService(NotificationManager.class).notify(12,notice());
+            }
+            synchronized (this) {
+                try { if (!rung && !closed) wait(delay); }
+                catch (InterruptedException e) { return; }
+                delay = rung ? 3000 : Math.min(delay*2,120000);
+                rung = false;
             }
         }
     }
 
     private void listen() {
-        try (SSLServerSocket host = (SSLServerSocket)identity().getServerSocketFactory().createServerSocket()) {
-            server = host;
-            if (closed) return;
-            host.setReuseAddress(true);
-            host.bind(new InetSocketAddress("0.0.0.0",Wire.PORT),6);
-            status = "等待电脑连接";
+        try {
+            server = new ServerSocket(0);
+            port = server.getLocalPort();
             while (!closed) {
-                SSLSocket s = (SSLSocket)host.accept();
-                if (closed || !(s.getInetAddress().isSiteLocalAddress() || s.getInetAddress().isLinkLocalAddress()) || (!paired() && seconds()==0)) {
-                    close(s); continue;
-                }
-                sockets.add(s);
-                try { workers.execute(() -> serve(s)); }
-                catch (RejectedExecutionException e) { sockets.remove(s); close(s); }
+                Socket s = server.accept();
+                new Thread(() -> {
+                    try (Socket socket = s) {
+                        socket.setSoTimeout(20000);
+                        socket.setTcpNoDelay(true);
+                        if (paired()) serve(socket,socket.getInputStream(),socket.getOutputStream());
+                    } catch (Exception ignored) {}
+                },"QingDi-Fetch").start();
             }
-        } catch (Exception e) {
-            if (!closed) {
-                status = "启动失败 · "+e.getClass().getSimpleName();
-                stopSelf();
-            }
-        }
+        } catch (IOException ignored) {}
     }
 
-    private void serve(SSLSocket s) { handle(s); }
-
-    private void handle(SSLSocket s) {
-        try (SSLSocket socket = s) {
-            socket.setSoTimeout(6500);
-            socket.setTcpNoDelay(true);
-            socket.startHandshake();
-            InputStream in = new BufferedInputStream(socket.getInputStream(),8192);
-            OutputStream out = new BufferedOutputStream(socket.getOutputStream(),65536);
-            if (!authenticate(Wire.line(in))) { Wire.send(out,"DENY"); return; }
-            synchronized (this) {
-                if (!paired() || closed || socket.isClosed()) return;
-                if (current != null) close(current);
-                current = socket;
+    static String lan() {
+        StringJoiner ips = new StringJoiner(",");
+        try {
+            for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!n.isUp() || !n.getName().matches("(wlan|swlan|ap|softap|p2p|eth).*")) continue;
+                for (InetAddress ip : Collections.list(n.getInetAddresses()))
+                    if (ip instanceof Inet4Address && ip.isSiteLocalAddress()) ips.add(ip.getHostAddress()+":"+port);
             }
-            socket.setSoTimeout(45000);
-            Wire.send(out,"OK");
-            while (socket == current && !closed) {
-                String req = Wire.line(in);
-                if (!req.matches("(NEXT|COPY|SAVE) [0-9]{1,18}")) break;
-                long id = Long.parseLong(req.substring(5));
-                if (req.startsWith("NEXT ")) library.next(id,out);
-                else library.send(id,req.startsWith("COPY "),out);
-            }
-        } catch (Exception ignored) {
-        } finally {
-            sockets.remove(s);
-            synchronized (this) { if (current==s) current=null; }
-        }
+        } catch (SocketException ignored) {}
+        return ips.length() == 0 ? "-" : ips.toString();
     }
 
-    private static void close(Closeable o) { if (o!=null) try { o.close(); } catch(IOException ignored) {} }
+    private static void close(Closeable o) { try { o.close(); } catch (IOException ignored) {} }
+
     @Override public void onDestroy() {
         closed = true;
-        if (live==this) live=null;
+        live = null;
+        unregisterReceiver(awake);
         close(server);
-        for(Socket s:sockets) close(s);
-        workers.shutdownNow();
+        for (Closeable link : links) close(link);
+        ring();
         library.close();
-        if (wake != null) { wake.release(); wake = null; }
-        if (!status.startsWith("启动失败")) status="已停止";
         super.onDestroy();
     }
 }

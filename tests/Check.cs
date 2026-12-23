@@ -1,75 +1,89 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
-using System.Windows.Media.Imaging;
+using System.Net.Sockets;
 using QingDi;
 
-static void Check(bool ok,string reason) { if(!ok)throw new Exception(reason); }
-static int Width(byte[] b){
-    using var mem=new MemoryStream(b);
-    return BitmapDecoder.Create(mem,BitmapCreateOptions.None,BitmapCacheOption.OnLoad).Frames[0].PixelWidth;
+static void Check(bool ok,string reason){if(!ok)throw new Exception(reason);}
+static async Task Until(Func<bool> ready,string reason) {
+    for(int i=0;i<400&&!ready();i++)await Task.Delay(20);
+    Check(ready(),reason);
 }
-var port=int.Parse(File.ReadAllText("port"));
-var original=File.ReadAllBytes("source.png");
-var target=Path.GetFullPath("downloads");
-Identity? peer=null;
-foreach(int round in new[]{0,1,2}){
-    using var ready=new ManualResetEventSlim();
-    using var done=new ManualResetEventSlim();
-    bool connected=false;
-    Item? received=null;
-    byte[]? copy=null;
-    string state="",sas="";
-    using var link=new Link(IPAddress.Loopback,round==1?peer! with { Fingerprint=new string('F',64)}:peer,
-        (s,ok)=>{state=s;if(s.Contains("核对"))sas=s.Replace(" ","");if(ok)connected=true;if(round==1)ready.Set();},
-        item=>{received=item;ready.Set();},(job,img,msg)=>{copy=img;done.Set();},_=>{},port:port,save:id=>peer=id,directory:target);
-    link.Start();
-    Check(ready.Wait(9000),"failed: "+state);
-    if(round==1){
-        Check(!connected && state.Contains("证书"),"certificate mismatch ignored");
-        Console.WriteLine("PASS mismatched certificate rejected before AUTH"); continue;
-    }
-    Check(connected && received!=null,"missing preview");
-    if(round==0)Check(sas.EndsWith(File.ReadAllText("code")),"codes differ");
-    Check(Width(received!.Thumb)==64 && received.Name=="合成图片.png","preview");
-    Thread.Sleep(150);
-    Check(!Directory.Exists(target) && !done.IsSet,"unsolicited transfer");
-    link.Fetch(new Request(received,round==0,0));
-    Check(done.Wait(6000),"transfer failed: "+state);
-    if(round==0) {
-        Check(copy!=null&&Width(copy)==850&&copy.SequenceEqual(original),"copy data");
-        Console.WriteLine($"PASS pair code, thumbnail only, on-demand image, full PNG decoded, {copy!.Length} bytes");
-    }else{
-        string path=Path.Combine(target,"合成图片.png");
-        Check(File.ReadAllBytes(path).SequenceEqual(original),"saved bytes");
-        string temp=Path.Combine(target,"second.part");
-        File.WriteAllText(temp,"new");
-        string saved=Local.Finish(temp,"合成图片.png",true);
-        Check(saved!=path&&File.ReadAllBytes(path).SequenceEqual(original),"overwrite");
-        Check(!Directory.EnumerateFiles(target,"*.part").Any(),"temporary files");
-        Console.WriteLine("PASS reconnect, original saved byte-for-byte, duplicate name and temp cleanup");
-    }
-}
-Check(!Local.FileLabel(@"..\a.exe",false).Contains('\\')&&Local.FileLabel("x.exe",false).EndsWith(".download"),"path");
-Check(!Local.IsPrivate(IPAddress.Parse("1.1.1.1"))&&Local.IsPrivate(IPAddress.Parse("192.168.137.3")),"LAN only");
-Console.WriteLine("PASS filename and IP validation");
 
-// Passive (phone-dials-PC) session test
-{
-    Item? item=null; string lastState=""; byte[]? got=null;
-    using var done=new ManualResetEventSlim();
-    using var link=new Link(IPAddress.Any,null,
-        (s,ok)=>{lastState=s;}, it=>{item=it;},
-        (req,img,msg)=>{got=img;done.Set();}, _=>{},port:41987,save:_=>{},directory:Path.GetFullPath("downloads"),passive:true);
-    link.Start();
-    Thread.Sleep(500);
-    var ps=System.Diagnostics.Process.Start("java",new[]{"-cp",".","local.qingdi.app.PeerDial","41987"})!;
-    try {
-        var sw=System.Diagnostics.Stopwatch.StartNew();
-        while(item==null&&sw.ElapsedMilliseconds<8000)Thread.Sleep(30);
-        Check(item!=null&&item.Name=="反向连接.png","passive preview missing: "+lastState);
-        link.Fetch(new Request(item!,true,0));
-        Check(done.Wait(6000)&&got!=null&&got.Length==180000,"passive fetch failed: "+lastState);
-        Check(ps.WaitForExit(6000)&&ps.ExitCode==0,"PeerDial exit failed; PC state="+lastState);
-        Console.WriteLine("PASS passive phone->PC TCP connect with PC TLS client auth, preview and on-demand download");
-    } finally { if(!ps.HasExited) ps.Kill(); }
+int port=int.Parse(File.ReadAllText("port"));
+var stop=CancellationToken.None;
+Identity? saved=null;
+bool agree=true;
+string shown="",last="";
+int asked=0;
+var items=new ConcurrentQueue<Item>();
+Link Create(Identity? peer)=>new(peer,x=>saved=x,(s,_)=>last=s,async code=>{
+    asked++;
+    shown=code.Replace(" ","");
+    if(agree)await Until(()=>File.Exists("code"),"code missing");
+    return agree;
+},items.Enqueue);
+async Task<Task> Open(Link link) {
+    var tcp=new TcpClient();
+    await tcp.ConnectAsync(IPAddress.Loopback,port);
+    return link.Run(tcp.GetStream(),stop);
 }
+async Task<byte[]> Get(Link link,int id,bool copy=false) {
+    using var data=new MemoryStream();
+    await link.Fetch(items.First(x=>x.Id==id),copy,data,_=>{},stop);
+    return data.ToArray();
+}
+
+agree=false;
+var link=Create(null);
+await await Open(link);
+Check(saved==null&&!link.Paired&&last=="配对未完成","rejected code still paired");
+Console.WriteLine("PASS rejecting the code on the PC leaves it unpaired");
+
+agree=true;
+File.Delete("code");
+await Open(link);
+await Until(()=>items.Count==5,"previews missing: "+last);
+Check(saved!=null&&shown==File.ReadAllText("code"),"codes differ");
+var first=items.First();
+Check(first.Name=="合成图片.png"&&first.Image&&first.Thumb.Length>0&&first.Lan.Length==0,"preview fields");
+Console.WriteLine("PASS matching codes, previews only");
+
+var image=File.ReadAllBytes("image");
+var archive=File.ReadAllBytes("archive");
+Check((await Get(link,42,true)).SequenceEqual(image),"image bytes");
+await Until(()=>items.Any(x=>x.Id==47),"push during transfer lost");
+Console.WriteLine("PASS original image intact while a new preview arrives");
+Check((await Get(link,44)).SequenceEqual(archive),"fallback bytes");
+Console.WriteLine("PASS unreachable LAN falls back to the main channel");
+try{await Get(link,45);Check(false,"missing file accepted");}catch(IOException e){Check(e.Message.Contains("不在"),e.Message);}
+Console.WriteLine("PASS deleted file reported");
+
+try{await Get(link,46);Check(false,"broken transfer accepted");}catch(IOException e){Check(e.Message.Contains("中断"),e.Message);}
+await Until(()=>last=="等待手机","disconnect not shown: "+last);
+Check((await Get(link,43)).SequenceEqual(archive),"LAN bytes");
+Console.WriteLine("PASS interrupted transfer reported, LAN works without the main channel");
+
+int count=items.Count;
+await Open(link);
+await Until(()=>last=="已连接","reconnect");
+await Task.Delay(200);
+Check(items.Count==count&&asked==2,"reconnect repeated previews or pairing");
+Console.WriteLine("PASS silent reconnect");
+
+await await Open(Create(saved! with{Fingerprint=new string('F',64)}));
+Check(last.Contains("未配对"),"foreign phone accepted: "+last);
+Console.WriteLine("PASS foreign phone rejected");
+
+File.Delete("code");
+await Open(Create(saved with{Token=new string('A',64)}));
+await Until(()=>asked==3&&last=="已连接","repair after phone reset: "+last);
+Console.WriteLine("PASS pairing again after the phone was reset");
+
+string dir=Directory.CreateDirectory("downloads").FullName;
+string Save(string text,string name){string t=Path.Combine(dir,Guid.NewGuid()+".part");File.WriteAllText(t,text);return Local.Finish(t,name);}
+string one=Save("1","a.pdf"),two=Save("2","a.pdf");
+Check(one!=two&&File.ReadAllText(one)=="1"&&Path.GetExtension(two)==".pdf","overwrite");
+Check(Path.GetDirectoryName(Save("3",@"..\..\x.txt"))==dir&&Path.GetFileName(Save("4","CON.txt"))=="_CON.txt","unsafe name");
+Check(!Local.IsPrivate(IPAddress.Parse("1.1.1.1"))&&Local.IsPrivate(IPAddress.Parse("192.168.137.3")),"LAN only");
+Console.WriteLine("PASS file names and address checks");
