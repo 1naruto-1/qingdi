@@ -22,8 +22,8 @@ public final class Home extends Activity {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> computers = new ArrayList<>();
     private LinearLayout body, codeBox, setupBox;
-    private TextView title, detail, code;
-    private Button connect, files, battery;
+    private TextView title, detail, code, dot;
+    private Button connect, send, files, battery, other;
     private ArrayAdapter<String> names;
     private AlertDialog picker;
 
@@ -58,6 +58,7 @@ public final class Home extends Activity {
         b.setTextColor(dark ? Color.WHITE : GREEN);
         b.setOnClickListener(v -> click.run());
         b.setMinHeight(px(50));
+        b.setStateListAnimator(null);
         parent.addView(b,below(12));
         return b;
     }
@@ -76,16 +77,28 @@ public final class Home extends Activity {
         scroll.setBackgroundColor(0xfff1f6f3);
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(px(21),px(24),px(21),px(32));
+        body.setPadding(px(18),px(8),px(18),px(28));
         scroll.addView(body);
         scroll.setOnApplyWindowInsetsListener((v,i) -> {
             android.graphics.Insets in = i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
             v.setPadding(in.left,in.top,in.right,in.bottom);
             return i;
         });
-        text(body,"轻递",17,GREEN,0,true);
-        title = text(body,"",30,INK,8,true);
-        detail = text(body,"",14,GREY,5,false);
+        LinearLayout head = card();
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(row);
+        dot = new TextView(this);
+        row.addView(dot,new LinearLayout.LayoutParams(px(12),px(12)));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(px(14),0,0,0);
+        row.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+        title = text(words,"",22,INK,0,true);
+        detail = text(words,"",14,GREY,2,false);
+        connect = button(head,"连接电脑",true,this::find);
+        send = button(head,"发送文件",true,() -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true),8));
 
         codeBox = card();
         text(codeBox,"电脑上的配对码一致吗？",17,INK,0,true);
@@ -94,14 +107,16 @@ public final class Home extends Activity {
         button(codeBox,"不一致",false,() -> Bridge.live.decide(false));
 
         setupBox = card();
-        text(setupBox,"还差一步",17,INK,0,true);
+        text(setupBox,"还需要开启",17,INK,0,true);
         files = button(setupBox,"允许读取新文件",true,() -> open(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION));
         battery = button(setupBox,"允许后台运行",true,() -> open(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS));
 
         LinearLayout more = card();
-        connect = button(more,"",true,this::find);
-        button(more,"应用设置（自启动）",false,() -> open(Settings.ACTION_APPLICATION_DETAILS_SETTINGS));
-        text(more,"新照片、截图和下载的文件会自动提醒电脑，点了复制或下载才传原文件。其他文件可用「分享 → 轻递」。",14,GREY,14,false);
+        text(more,"自动提醒",17,INK,0,true);
+        text(more,"新照片、截图和下载的文件会在电脑上弹窗，点了复制或下载才传原文件。",14,GREY,6,false);
+        text(more,"手机重启后也要自动连接，请在应用设置里打开「自启动」。",14,GREY,6,false);
+        button(more,"应用设置",false,() -> open(Settings.ACTION_APPLICATION_DETAILS_SETTINGS));
+        other = button(more,"换一台电脑",false,this::find);
         setContentView(scroll);
 
         IntentFilter filter = new IntentFilter(BluetoothDevice.ACTION_FOUND);
@@ -162,24 +177,43 @@ public final class Home extends Activity {
             List<Uri> many = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
             if (many != null) uris.addAll(many);
         }
+        if (share(uris)) finish();
+    }
+
+    private boolean share(List<Uri> uris) {
         uris.removeIf(u -> u == null || !"content".equals(u.getScheme()));
-        if (uris.isEmpty()) return;
+        if (uris.isEmpty()) return false;
         ClipData clip = ClipData.newRawUri("",uris.get(0));
         for (Uri u : uris.subList(1,uris.size())) clip.addItem(new ClipData.Item(u));
         Intent share = new Intent(this,Bridge.class).setAction("share").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         share.setClipData(clip);
         startForegroundService(share);
-        Toast.makeText(this,"已提醒电脑",Toast.LENGTH_SHORT).show();
-        finish();
+        Bridge b = Bridge.live;
+        Toast.makeText(this,b != null && b.online() ? "已提醒电脑" : "连上电脑后会提醒",Toast.LENGTH_SHORT).show();
+        return true;
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request,result,data);
+        if (request != 8 || data == null) return;
+        List<Uri> uris = new ArrayList<>();
+        ClipData many = data.getClipData();
+        for (int n = 0; many != null && n < many.getItemCount(); n++) uris.add(many.getItemAt(n).getUri());
+        if (many == null) uris.add(data.getData());
+        share(uris);
     }
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
             Bridge b = Bridge.live;
             boolean paired = b != null && b.paired(), online = b != null && b.online();
-            title.setText(online ? "已连接" : paired ? "等待电脑" : b != null && b.pairing() ? "正在连接…" : "连接你的电脑");
-            detail.setText(paired ? b.computer() : "在电脑上打开轻递，然后点下方按钮。");
-            connect.setText(paired ? "换一台电脑" : "连接电脑");
+            boolean pairing = b != null && b.pairing();
+            title.setText(online ? "已连接" : paired ? "等待电脑" : pairing ? "正在连接…" : "连接你的电脑");
+            detail.setText(paired ? b.computer() : "先在电脑上打开轻递");
+            dot.setBackground(shape(online ? 0xff089b76 : 0xffb4c4c0,6));
+            connect.setVisibility(paired ? View.GONE : View.VISIBLE);
+            send.setVisibility(paired ? View.VISIBLE : View.GONE);
+            other.setVisibility(paired ? View.VISIBLE : View.GONE);
             String pin = b == null ? null : b.code();
             codeBox.setVisibility(pin == null ? View.GONE : View.VISIBLE);
             if (pin != null) code.setText(pin.substring(0,4)+"  "+pin.substring(4,8)+"  "+pin.substring(8));

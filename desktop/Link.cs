@@ -14,7 +14,9 @@ using System.Threading.Tasks;
 namespace QingDi;
 
 record Identity(string Fingerprint,string Token);
-record Item(long Id,bool Image,string Name,long Size,IPEndPoint[] Lan,byte[] Thumb);
+record Item(long Id,char Kind,string Name,long Size,IPEndPoint[] Lan,byte[] Thumb) {
+    public bool Image=>Kind=='I';
+}
 
 static class Local {
     public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"QingDi");
@@ -55,15 +57,14 @@ static class Local {
         throw new IOException();
     }
     public static string Size(long bytes)=>bytes<1048576?$"{Math.Max(1,bytes/1024)} KB":$"{bytes/1048576.0:F1} MB";
-    public static string Downloads=>Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Downloads","轻递");
 }
 
 sealed class Download {
     readonly Stream file;
-    readonly Action<string> progress;
+    readonly Action<long,long> progress;
     readonly TaskCompletionSource done=new(TaskCreationOptions.RunContinuationsAsynchronously);
-    long total=-1,got;
-    public Download(Stream file,Action<string> progress){this.file=file;this.progress=progress;}
+    long total=-1,got,shown;
+    public Download(Stream file,Action<long,long> progress){this.file=file;this.progress=progress;}
     public Task Done=>done.Task;
     public long Got=>got;
     public void Begin(long size){total=size;if(size==0)done.TrySetResult();}
@@ -72,7 +73,7 @@ sealed class Download {
         if(got+part.Length>total){Fail("传输数据异常");return;}
         file.Write(part);
         got+=part.Length;
-        progress($"{got*100/total}%  ·  {Local.Size(total)}");
+        if(Environment.TickCount64-shown>=100||got==total){shown=Environment.TickCount64;progress(got,total);}
         if(got==total)done.TrySetResult();
     }
     public void Fail(string reason)=>done.TrySetException(new IOException(reason));
@@ -121,7 +122,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
         return (tls,cert);
     }
 
-    public async Task Run(Stream raw,CancellationToken stop) {
+    public async Task Run(Stream raw,string phone,CancellationToken stop) {
         SslStream? tls=null;
         try {
             (tls,var cert)=await Secure(raw,stop);
@@ -131,7 +132,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
             } else await Pair(tls,cert,stop);
             channel?.Dispose();
             channel=tls;
-            state("已连接",true);
+            state(phone,true);
             await Write(tls,"FROM "+cursor,stop);
             await Pump(tls,()=>current,stop);
         } catch(AuthenticationException) {state("拒绝了一台未配对的手机",channel!=null);}
@@ -142,7 +143,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
             if(channel==tls) {
                 channel=null;
                 current?.Fail("连接中断，请重试");
-                if(tls!=null)state("等待手机",false);
+                if(tls!=null)state("",false);
             }
         }
     }
@@ -170,7 +171,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
                     var thumb=await Bytes(tls,int.Parse(p[6]),262144,stop);
                     if(id<=cursor)break;
                     cursor=id;
-                    arrived(new Item(id,p[2]=="I",Encoding.UTF8.GetString(Convert.FromBase64String(p[3])),long.Parse(p[4]),lan,thumb));
+                    arrived(new Item(id,p[2][0],Encoding.UTF8.GetString(Convert.FromBase64String(p[3])),long.Parse(p[4]),lan,thumb));
                     break;
                 case "DATA":target()?.Begin(long.Parse(p[1]));break;
                 case "PART":
@@ -184,17 +185,19 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
         }
     }
 
-    public async Task Fetch(Item item,bool copy,Stream file,Action<string> progress,CancellationToken stop) {
+    public async Task Fetch(Item item,bool copy,Stream file,Action<long,long> progress,CancellationToken stop) {
         await fetching.WaitAsync(stop);
         try {
             string request=(copy?"COPY ":"SAVE ")+item.Id;
             foreach(var ip in item.Lan)
                 if(await Direct(ip,request,file,progress,stop))return;
+            for(int i=0;channel==null&&i<100;i++)await Task.Delay(100,stop);
             var tls=channel??throw new IOException("手机未连接");
             var job=current=new Download(file,progress);
             await Write(tls,request,stop);
             for(long before=-1;!job.Done.IsCompleted;) {
                 await Task.WhenAny(job.Done,Task.Delay(20000,stop));
+                if(stop.IsCancellationRequested){tls.Dispose();stop.ThrowIfCancellationRequested();}
                 if(!job.Done.IsCompleted&&job.Got==before){job.Fail("传输超时，请重试");tls.Dispose();}
                 before=job.Got;
             }
@@ -202,7 +205,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
         } finally {current=null;fetching.Release();}
     }
 
-    async Task<bool> Direct(IPEndPoint ip,string request,Stream file,Action<string> progress,CancellationToken stop) {
+    async Task<bool> Direct(IPEndPoint ip,string request,Stream file,Action<long,long> progress,CancellationToken stop) {
         var known=peer;
         if(known==null)return false;
         using var tcp=new TcpClient{NoDelay=true};
@@ -215,7 +218,7 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
             using(tls) {
                 await Write(tls,"AUTH "+known.Token,limit.Token);
                 if(await Read(tls,limit.Token)!="OK")return false;
-                var job=new Download(file,s=>{limit.CancelAfter(20000);progress(s);});
+                var job=new Download(file,(got,total)=>{limit.CancelAfter(20000);progress(got,total);});
                 await Write(tls,request,limit.Token);
                 await Pump(tls,()=>job,limit.Token);
                 await job.Done;

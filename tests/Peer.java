@@ -73,13 +73,20 @@ public final class Peer implements Session.Host {
         if (after < 43) item(s,43,"F","资料.zip",archive.length,near,new byte[0]);
         if (after < 44) item(s,44,"F","离线.zip",archive.length,"127.0.0.1:1",new byte[0]);
         if (after < 45) item(s,45,"F","已删除.txt",5,near,new byte[0]);
-        if (after < 46) item(s,46,"F","中断.zip",archive.length,"-",new byte[0]);
+        if (after < 47) item(s,46,"V","很慢.mp4",archive.length,"-",new byte[0]);
+        if (after < 47) item(s,47,"F","中断.zip",archive.length,"-",new byte[0]);
     }
 
     @Override public void fetch(Session s, long id, boolean copy) throws IOException {
         if (id == 45) { s.send("ERR GONE"); return; }
-        if (id == 46) { s.send("DATA 900"); s.send("PART 5",new byte[5],5); s.close(); return; }
-        if (id == 42) new Thread(() -> item(s,47,"F","传输中到达.txt",5,"-",new byte[0])).start();
+        if (id == 47) { s.send("DATA 900"); s.send("PART 5",new byte[5],5); s.close(); return; }
+        if (id == 46) {
+            s.send("DATA 900");
+            s.send("PART 5",new byte[5],5);
+            try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+            return;
+        }
+        if (id == 42) new Thread(() -> item(s,48,"F","传输中到达.txt",5,"-",new byte[0])).start();
         byte[] data = id == 42 ? image : archive;
         s.stream(new ByteArrayInputStream(data),data.length);
     }

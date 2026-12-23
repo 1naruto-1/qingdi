@@ -31,11 +31,11 @@ final class Library {
         final long id;
         final Uri uri;
         final String name;
-        final boolean image;
+        final char kind;
         final long size;
         final byte[] preview;
-        Entry(long id, Uri uri, String name, boolean image, long size, byte[] preview) {
-            this.id = id; this.uri = uri; this.name = name; this.image = image; this.size = size; this.preview = preview;
+        Entry(long id, Uri uri, String name, char kind, long size, byte[] preview) {
+            this.id = id; this.uri = uri; this.name = name; this.kind = kind; this.size = size; this.preview = preview;
         }
     }
 
@@ -101,9 +101,9 @@ final class Library {
     }
 
     private void add(Uri uri, String name, String type, long size) {
-        boolean image = type.startsWith("image/");
+        char kind = type.startsWith("image/") ? 'I' : type.startsWith("video/") ? 'V' : 'F';
         byte[] preview = new byte[0];
-        if (image || type.startsWith("video/")) {
+        if (kind != 'F') {
             try {
                 Bitmap b = resolver.loadThumbnail(uri,new Size(320,320),null);
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -113,7 +113,7 @@ final class Library {
             } catch (IOException | RuntimeException ignored) {}
         }
         lastId = Math.max(lastId+1,System.currentTimeMillis());
-        Entry entry = new Entry(lastId,uri,Wire.name(name == null ? "file" : name),image,size,preview);
+        Entry entry = new Entry(lastId,uri,Wire.name(name == null ? "file" : name),kind,size,preview);
         synchronized (recent) {
             if (recent.size() >= LIMIT) recent.removeFirst();
             recent.addLast(entry);
@@ -125,7 +125,7 @@ final class Library {
     private void push(Entry e) {
         if (follower == null) return;
         try {
-            follower.send("ITEM "+e.id+" "+(e.image ? "I" : "F")+" "+e.name+" "+e.size+" "+Bridge.lan()+" "+e.preview.length,
+            follower.send("ITEM "+e.id+" "+e.kind+" "+e.name+" "+e.size+" "+Bridge.lan()+" "+e.preview.length,
                 e.preview,e.preview.length);
         } catch (IOException x) {
             follower.close();
@@ -167,7 +167,7 @@ final class Library {
         File temp = null;
         try {
             String type = resolver.getType(e.uri);
-            if (copy && e.image && !"image/jpeg".equals(type) && !"image/png".equals(type)) temp = convert(e);
+            if (copy && e.kind == 'I' && !"image/jpeg".equals(type) && !"image/png".equals(type)) temp = convert(e);
             try (ParcelFileDescriptor file = temp == null ? resolver.openFileDescriptor(e.uri,"r")
                     : ParcelFileDescriptor.open(temp,ParcelFileDescriptor.MODE_READ_ONLY);
                  InputStream in = new FileInputStream(file.getFileDescriptor())) {

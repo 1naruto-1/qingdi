@@ -10,8 +10,10 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -26,8 +28,8 @@ static class Program {
         if(args is ["--check-ui"]) {
             _=new Application();
             var main=new Main();
-            var notice=new Notice(main,new Entry(new Item(1,true,"test.png",1,[],[]),(_,_)=>Task.CompletedTask));
-            main.Measure(new Size(520,620));notice.Measure(new Size(381,300));
+            var notice=new Notice(main,12,new Entry(new Item(1,'I',"test.png",1,[],[]),(_,_)=>Task.CompletedTask));
+            main.Measure(new Size(500,640));notice.Measure(new Size(381,300));
             return 0;
         }
         using var show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\QingDi.Show",out bool first);
@@ -41,17 +43,6 @@ static class Program {
     }
 }
 
-static class Startup {
-    const string Key=@"Software\Microsoft\Windows\CurrentVersion\Run",Name="QingDi";
-    public static bool Enabled {
-        get{using var k=Registry.CurrentUser.OpenSubKey(Key);return k?.GetValue(Name)!=null;}
-        set{
-            using var k=Registry.CurrentUser.CreateSubKey(Key);
-            if(value)k.SetValue(Name,$"\"{Environment.ProcessPath}\" --tray");else k.DeleteValue(Name,false);
-        }
-    }
-}
-
 sealed class Act(Action run) : ICommand {
     public event EventHandler? CanExecuteChanged{add{}remove{}}
     public bool CanExecute(object? _)=>true;
@@ -60,29 +51,47 @@ sealed class Act(Action run) : ICommand {
 
 sealed class Entry : INotifyPropertyChanged {
     public event PropertyChangedEventHandler? PropertyChanged;
+    long started;
     public Item Item {get;}
     public string Name=>Item.Name;
     public string Kind {get;}
     public ImageSource? Thumb {get;}
     public string Note {get;private set;}
-    public bool Idle {get;private set;}=true;
+    public bool Busy=>Job!=null;
+    public bool Idle=>Job==null;
+    public double Progress {get;private set;}
     public string? Path {get;set;}
-    public BitmapSource? Picture {get;set;}
-    public string SaveText=>Path!=null?"打开位置":Item.Image?"下载原图":"下载";
+    public byte[]? Data {get;set;}
+    public CancellationTokenSource? Job {get;private set;}
+    public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
     public ICommand Copy {get;}
     public ICommand Save {get;}
+    public ICommand Cancel {get;}
     public Entry(Item item,Func<Entry,bool,Task> fetch) {
         Item=item;
-        Kind=item.Image?"图片":System.IO.Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant() is {Length:>0 and <6} ext?ext:"文件";
+        Kind=item.Image?"图片":item.Kind=='V'?"视频":System.IO.Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant() is {Length:>0 and <6} ext?ext:"文件";
         Note=$"{DateTimeOffset.FromUnixTimeMilliseconds(item.Id).LocalDateTime:HH:mm}  ·  {Local.Size(item.Size)}";
         try{Thumb=Images.Decode(item.Thumb,2000000);}catch{}
         Copy=new Act(()=>fetch(this,true));
         Save=new Act(()=>fetch(this,false));
+        Cancel=new Act(()=>Job?.Cancel());
     }
-    public void Show(string note,bool idle) {
-        Note=note;Idle=idle;
-        PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(null));
+    void Refresh()=>PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(null));
+    public CancellationToken Begin(CancellationToken stop) {
+        Job=CancellationTokenSource.CreateLinkedTokenSource(stop);
+        Progress=0;started=0;Note="等待传输…";
+        Refresh();
+        return Job.Token;
     }
+    public void Advance(long got,long total) {
+        if(Job==null)return;
+        if(started==0)started=Environment.TickCount64;
+        long spent=Environment.TickCount64-started,left=spent*(total-got)/Math.Max(got,1)/1000;
+        Progress=(double)got/total;
+        Note=$"{got*100/total}%"+(spent<800?"":left>=60?$"  ·  约 {left/60+1} 分钟":$"  ·  约 {left+1} 秒");
+        Refresh();
+    }
+    public void End(string note){Job?.Dispose();Job=null;Note=note;Refresh();}
 }
 
 static class Images {
@@ -116,10 +125,22 @@ partial class Main : Window {
     Forms.NotifyIcon? tray;
     Link link=null!;
     TaskCompletionSource<bool>? answer;
-    bool online,told;
-    string problem="";
+    readonly Settings settings=Settings.Load();
+    bool online,told,paused;
+    string problem="",phone="";
 
-    public Main(){InitializeComponent();List.ItemsSource=entries;}
+    public Main() {
+        InitializeComponent();
+        List.ItemsSource=entries;
+        entries.CollectionChanged+=(_,_)=>{
+            Empty.Visibility=entries.Count==0?Visibility.Visible:Visibility.Collapsed;
+            ClearButton.Visibility=entries.Count==0||Options.IsVisible?Visibility.Collapsed:Visibility.Visible;
+        };
+        Options.DataContext=settings;
+        Where.ToolTip=Where.Text=settings.Folder;
+        foreach(RadioButton b in Durations.Children)b.IsChecked=(string)b.Tag==settings.Seconds.ToString();
+        Version.Text="轻递 "+GetType().Assembly.GetName().Version!.ToString(3);
+    }
 
     internal void Begin() {
         Identity? peer=null;
@@ -127,11 +148,12 @@ partial class Main : Window {
         link=new Link(peer,Local.Save,(s,ok)=>Ui(()=>Status(s,ok)),Confirm,item=>Ui(()=>Add(item)));
         if(Startup.Enabled)Startup.Enabled=true;
         var menu=new Forms.ContextMenuStrip();
-        menu.Items.Add("打开",null,(_,_)=>Open());
-        var auto=new Forms.ToolStripMenuItem("开机自启"){CheckOnClick=true};
-        auto.Click+=(_,_)=>Startup.Enabled=auto.Checked;
-        menu.Opening+=(_,_)=>auto.Checked=Startup.Enabled;
-        menu.Items.Add(auto);
+        menu.Items.Add("打开轻递",null,(_,_)=>Open());
+        menu.Items.Add("打开保存位置",null,(_,_)=>Reveal());
+        var pause=new Forms.ToolStripMenuItem("暂停弹窗"){CheckOnClick=true};
+        pause.Click+=(_,_)=>{paused=pause.Checked;Status("",online);};
+        menu.Items.Add(pause);
+        menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出",null,(_,_)=>{stop.Cancel();tray!.Dispose();Application.Current.Shutdown();});
         tray=new Forms.NotifyIcon{ContextMenuStrip=menu,Visible=true};
         tray.MouseClick+=(_,e)=>{if(e.Button==Forms.MouseButtons.Left)Open();};
@@ -142,7 +164,7 @@ partial class Main : Window {
             told=true;
         };
         Status("",false);
-        _=Bluetooth.Serve(s=>link.Run(s,stop.Token),()=>!link.Paired,s=>Ui(()=>{problem=s;Status("",online);}),stop.Token);
+        _=Bluetooth.Serve((s,name)=>link.Run(s,name,stop.Token),()=>!link.Paired,s=>Ui(()=>{problem=s;Status("",online);}),stop.Token);
     }
 
     void Ui(Action action)=>Dispatcher.InvokeAsync(()=>{if(!stop.IsCancellationRequested)action();});
@@ -150,13 +172,14 @@ partial class Main : Window {
 
     void Status(string text,bool connected) {
         online=connected;
+        if(connected&&text!=""){phone=text;text="";}
         if(answer!=null&&(connected||text!="")){answer.TrySetResult(connected);answer=null;CodeBox.Visibility=Visibility.Collapsed;}
         State.Text=problem!=""?problem:text!=""?text:connected?"已连接":link.Paired?"等待手机":"连接手机";
-        Tip.Visibility=link.Paired?Visibility.Collapsed:Visibility.Visible;
-        Tip.Text="保持此窗口打开，在手机「轻递」里点「连接电脑」，选择 "+Environment.MachineName;
-        Reset.Visibility=link.Paired?Visibility.Visible:Visibility.Collapsed;
-        tray!.Icon=connected?on:off;
-        tray.Text="轻递 · "+State.Text;
+        Tip.Text=paused?"弹窗已暂停，可在托盘图标恢复":connected?phone:link.Paired?"手机靠近并开启蓝牙后会自动连接":"在手机「轻递」里点「连接电脑」，选择 "+Environment.MachineName;
+        Dot.Fill=new SolidColorBrush(connected?Color.FromRgb(8,155,118):Color.FromRgb(170,186,182));
+        PhoneRow.Visibility=link.Paired?Visibility.Visible:Visibility.Collapsed;
+        tray!.Icon=connected&&!paused?on:off;
+        tray.Text="轻递 · "+(paused?"弹窗已暂停":State.Text);
     }
 
     Task<bool> Confirm(string code) {
@@ -168,25 +191,47 @@ partial class Main : Window {
         answer?.TrySetResult(ok);
         answer=null;
         CodeBox.Visibility=Visibility.Collapsed;
-        if(ok){State.Text="等待手机确认";Startup.Enabled=true;}
+        if(ok){State.Text="等待手机确认";Autostart.IsChecked=true;}
     }
     void Accept(object sender,RoutedEventArgs e)=>Answer(true);
     void Reject(object sender,RoutedEventArgs e)=>Answer(false);
 
     void Forget(object sender,RoutedEventArgs e) {
         if(MessageBox.Show(this,"忘记这台手机？之后需要重新配对。","轻递",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
-        Local.Forget();link.Forget();entries.Clear();Empty.Visibility=Visibility.Visible;
+        Local.Forget();link.Forget();
+        Clear(sender,e);
         Status("",false);
+        Flip(sender,e);
+    }
+
+    void Clear(object sender,RoutedEventArgs e) {
+        foreach(var entry in entries.Where(x=>x.Idle).ToArray())entries.Remove(entry);
+    }
+    void Flip(object sender,RoutedEventArgs e) {
+        bool options=!Options.IsVisible;
+        Options.Visibility=options?Visibility.Visible:Visibility.Collapsed;
+        Recent.Visibility=options?Visibility.Collapsed:Visibility.Visible;
+        ClearButton.Visibility=options||entries.Count==0?Visibility.Collapsed:Visibility.Visible;
+        Gear.Content=options?"\uE72B":"\uE713";
+        Gear.ToolTip=options?"返回":"设置";
+    }
+    void Changed(object sender,RoutedEventArgs e) {
+        if(e.OriginalSource is RadioButton {Tag:string seconds})settings.Seconds=int.Parse(seconds);
+        settings.Save();
+    }
+    void Browse(object sender,RoutedEventArgs e) {
+        var dialog=new OpenFolderDialog{Title="选择保存位置",InitialDirectory=settings.Folder};
+        if(dialog.ShowDialog(this)==true)Where.Text=settings.Folder=dialog.FolderName;
+        Where.ToolTip=Where.Text;
     }
 
     void Add(Item item) {
         var entry=new Entry(item,Fetch);
         entries.Insert(0,entry);
         if(entries.Count>24)entries.RemoveAt(24);
-        Empty.Visibility=Visibility.Collapsed;
-        if(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-item.Id>120000)return;
+        if(paused||!settings.Wants(item)||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-item.Id>120000)return;
         while(notices.Count>=3)notices[0].Close();
-        var n=new Notice(this,entry);
+        var n=new Notice(this,settings.Seconds,entry);
         n.Closed+=(_,_)=>{notices.Remove(n);Arrange();};
         n.SizeChanged+=(_,_)=>Arrange();
         notices.Add(n);
@@ -199,35 +244,40 @@ partial class Main : Window {
     }
 
     async Task Fetch(Entry entry,bool copy) {
+        if(entry.Busy)return;
         if(!copy&&File.Exists(entry.Path)){Process.Start("explorer.exe",$"/select,\"{entry.Path}\"");return;}
         uint before=GetClipboardSequenceNumber();
-        entry.Show(copy?"正在复制…":"正在下载…",false);
-        void Progress(string s)=>Ui(()=>{if(!entry.Idle)entry.Show(s,false);});
+        var token=entry.Begin(stop.Token);
+        void Progress(long got,long total)=>Ui(()=>entry.Advance(got,total));
         try {
             if(copy&&entry.Item.Image) {
-                if(entry.Picture==null) {
+                bool fetched=entry.Data==null;
+                if(fetched) {
                     using var data=new MemoryStream();
-                    await link.Fetch(entry.Item,true,data,Progress,stop.Token);
-                    entry.Picture=await Task.Run(()=>Images.Decode(data.ToArray(),52000000))??throw new IOException("图片过大，请下载原图");
-                    if(GetClipboardSequenceNumber()!=before)throw new IOException("剪贴板有新内容，再点一次即可复制");
+                    await link.Fetch(entry.Item,true,data,Progress,token);
+                    entry.Data=data.ToArray();
                 }
-                await ToClipboard(()=>Clipboard.SetImage(entry.Picture));
-                entry.Picture=null;
+                var picture=await Task.Run(()=>Images.Decode(entry.Data!,52000000))??throw new IOException("图片过大，请下载原图");
+                if(fetched&&GetClipboardSequenceNumber()!=before)throw new IOException("剪贴板有新内容，再点一次即可复制");
+                await ToClipboard(()=>Clipboard.SetImage(picture));
             } else {
-                if(!File.Exists(entry.Path))entry.Path=await Save(entry.Item,Progress);
+                if(!File.Exists(entry.Path))entry.Path=await Save(entry.Item,Progress,token);
                 if(copy)await ToClipboard(()=>Clipboard.SetFileDropList(new StringCollection{entry.Path!}));
             }
-            entry.Show(copy?"已复制，可直接粘贴":"已下载",true);
-        } catch(IOException x){entry.Show(x.Message,true);}
-        catch(Exception){entry.Show(copy?"复制失败，请重试":"下载失败，请重试",true);}
+            entry.End(copy?"已复制，可直接粘贴":"已保存到 "+Path.GetFileName(Path.GetDirectoryName(entry.Path)));
+        } catch(OperationCanceledException){entry.End("已取消");}
+        catch(IOException x){entry.End(x.Message);}
+        catch(Exception){entry.End(copy?"复制失败，请重试":"下载失败，请重试");}
     }
 
-    async Task<string> Save(Item item,Action<string> progress) {
-        Directory.CreateDirectory(Local.Downloads);
-        string temp=Path.Combine(Local.Downloads,Guid.NewGuid().ToString("N")+".part");
+    async Task<string> Save(Item item,Action<long,long> progress,CancellationToken token) {
+        string temp=Path.Combine(settings.Folder,Guid.NewGuid().ToString("N")+".part");
+        FileStream file;
+        try{Directory.CreateDirectory(settings.Folder);file=new FileStream(temp,FileMode.CreateNew);}
+        catch(Exception){throw new IOException("保存位置无法写入，请在设置里更改");}
         try {
-            using(var file=new FileStream(temp,FileMode.CreateNew))await link.Fetch(item,false,file,progress,stop.Token);
-            if(!item.Image)File.WriteAllText(temp+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n");
+            using(file)await link.Fetch(item,false,file,progress,token);
+            if(!item.Image)try{File.WriteAllText(temp+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n");}catch(IOException){}
             return Local.Finish(temp,item.Name);
         } finally{File.Delete(temp);}
     }
@@ -239,25 +289,28 @@ partial class Main : Window {
         }
     }
 
-    void Folder(object sender,RoutedEventArgs e) {
-        Directory.CreateDirectory(Local.Downloads);
-        Process.Start(new ProcessStartInfo(Local.Downloads){UseShellExecute=true});
+    void Reveal() {
+        try{Process.Start(new ProcessStartInfo(settings.Folder){UseShellExecute=true});}
+        catch(Exception){Open();if(!Options.IsVisible)Flip(this,new RoutedEventArgs());}
     }
+    void OpenFolder(object sender,RoutedEventArgs e)=>Reveal();
 }
 
 partial class Notice : Window {
-    readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromSeconds(12)};
-    internal Notice(Main main,Entry entry) {
+    readonly DispatcherTimer timer=new();
+    internal Notice(Main main,int seconds,Entry entry) {
+        timer.Interval=TimeSpan.FromSeconds(seconds);
         InitializeComponent();
-        Dismiss.Style=(Style)main.FindResource(typeof(System.Windows.Controls.Button));
         Resources.MergedDictionaries.Add(main.Resources);
         Card.ContentTemplate=(DataTemplate)main.FindResource("Card");
         DataContext=entry;
         timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle)Close();};
-        void Changed(object? s,PropertyChangedEventArgs e){timer.Stop();timer.Interval=TimeSpan.FromSeconds(5);timer.Start();}
+        void Changed(object? s,PropertyChangedEventArgs e){timer.Stop();timer.Interval=TimeSpan.FromSeconds(Math.Min(seconds,5));timer.Start();}
         entry.PropertyChanged+=Changed;
         Closed+=(_,_)=>{timer.Stop();entry.PropertyChanged-=Changed;};
         timer.Start();
+        Opacity=0;
+        Loaded+=(_,_)=>BeginAnimation(OpacityProperty,new DoubleAnimation(1,TimeSpan.FromMilliseconds(160)));
     }
     void Hide(object sender,RoutedEventArgs e)=>Close();
 }

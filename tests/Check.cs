@@ -26,11 +26,11 @@ Link Create(Identity? peer)=>new(peer,x=>saved=x,(s,_)=>last=s,async code=>{
 async Task<Task> Open(Link link) {
     var tcp=new TcpClient();
     await tcp.ConnectAsync(IPAddress.Loopback,port);
-    return link.Run(tcp.GetStream(),stop);
+    return link.Run(tcp.GetStream(),"手机",stop);
 }
 async Task<byte[]> Get(Link link,int id,bool copy=false) {
     using var data=new MemoryStream();
-    await link.Fetch(items.First(x=>x.Id==id),copy,data,_=>{},stop);
+    await link.Fetch(items.First(x=>x.Id==id),copy,data,(_,_)=>{},stop);
     return data.ToArray();
 }
 
@@ -43,7 +43,7 @@ Console.WriteLine("PASS rejecting the code on the PC leaves it unpaired");
 agree=true;
 File.Delete("code");
 await Open(link);
-await Until(()=>items.Count==5,"previews missing: "+last);
+await Until(()=>items.Count==6,"previews missing: "+last);
 Check(saved!=null&&shown==File.ReadAllText("code"),"codes differ");
 var first=items.First();
 Check(first.Name=="合成图片.png"&&first.Image&&first.Thumb.Length>0&&first.Lan.Length==0,"preview fields");
@@ -52,21 +52,35 @@ Console.WriteLine("PASS matching codes, previews only");
 var image=File.ReadAllBytes("image");
 var archive=File.ReadAllBytes("archive");
 Check((await Get(link,42,true)).SequenceEqual(image),"image bytes");
-await Until(()=>items.Any(x=>x.Id==47),"push during transfer lost");
+await Until(()=>items.Any(x=>x.Id==48),"push during transfer lost");
 Console.WriteLine("PASS original image intact while a new preview arrives");
 Check((await Get(link,44)).SequenceEqual(archive),"fallback bytes");
 Console.WriteLine("PASS unreachable LAN falls back to the main channel");
 try{await Get(link,45);Check(false,"missing file accepted");}catch(IOException e){Check(e.Message.Contains("不在"),e.Message);}
 Console.WriteLine("PASS deleted file reported");
 
-try{await Get(link,46);Check(false,"broken transfer accepted");}catch(IOException e){Check(e.Message.Contains("中断"),e.Message);}
-await Until(()=>last=="等待手机","disconnect not shown: "+last);
+try{await Get(link,47);Check(false,"broken transfer accepted");}catch(IOException e){Check(e.Message.Contains("中断"),e.Message);}
+await Until(()=>last=="","disconnect not shown: "+last);
 Check((await Get(link,43)).SequenceEqual(archive),"LAN bytes");
 Console.WriteLine("PASS interrupted transfer reported, LAN works without the main channel");
 
+await Open(link);
+await Until(()=>last=="手机","reconnect before cancel");
+using(var cancel=new CancellationTokenSource(400)) {
+    var clock=System.Diagnostics.Stopwatch.StartNew();
+    try{await link.Fetch(items.First(x=>x.Kind=='V'),false,Stream.Null,(_,_)=>{},cancel.Token);Check(false,"cancel ignored");}
+    catch(OperationCanceledException){}
+    Check(clock.ElapsedMilliseconds<1500,"cancel too slow");
+}
+await Until(()=>last=="","cancel keeps the stale channel");
+var retry=Get(link,42,true);
+await Open(link);
+Check((await retry).SequenceEqual(image),"fetch did not wait for the phone to return");
+Console.WriteLine("PASS cancelled transfer, next one waits for reconnect");
+
 int count=items.Count;
 await Open(link);
-await Until(()=>last=="已连接","reconnect");
+await Until(()=>last=="手机","reconnect");
 await Task.Delay(200);
 Check(items.Count==count&&asked==2,"reconnect repeated previews or pairing");
 Console.WriteLine("PASS silent reconnect");
@@ -77,7 +91,7 @@ Console.WriteLine("PASS foreign phone rejected");
 
 File.Delete("code");
 await Open(Create(saved with{Token=new string('A',64)}));
-await Until(()=>asked==3&&last=="已连接","repair after phone reset: "+last);
+await Until(()=>asked==3&&last=="手机","repair after phone reset: "+last);
 Console.WriteLine("PASS pairing again after the phone was reset");
 
 string dir=Directory.CreateDirectory("downloads").FullName;

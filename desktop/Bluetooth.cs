@@ -35,7 +35,14 @@ sealed class Duplex(StreamSocket socket) : Stream {
 static class Bluetooth {
     static readonly RfcommServiceId Service=RfcommServiceId.FromUuid(Guid.Parse("7a1c5b52-6d0e-4d5e-9b1a-51d1c0de4182"));
 
-    public static async Task Serve(Func<Stream,Task> session,Func<bool> discoverable,Action<string> problem,CancellationToken stop) {
+    static async Task<string> Name(StreamSocket socket) {
+        try {
+            using var device=await BluetoothDevice.FromHostNameAsync(socket.Information.RemoteHostName);
+            return device.Name;
+        } catch{return "";}
+    }
+
+    public static async Task Serve(Func<Stream,string,Task> session,Func<bool> discoverable,Action<string> problem,CancellationToken stop) {
         while(!stop.IsCancellationRequested) {
             var changed=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             void Resumed(object s,PowerModeChangedEventArgs e){if(e.Mode==PowerModes.Resume)changed.TrySetResult();}
@@ -53,7 +60,10 @@ static class Bluetooth {
                     else {
                         provider=await RfcommServiceProvider.CreateAsync(Service);
                         using var listener=new StreamSocketListener();
-                        listener.ConnectionReceived+=async(_,e)=>{using var stream=new Duplex(e.Socket);await session(stream);};
+                        listener.ConnectionReceived+=async(_,e)=>{
+                            using var stream=new Duplex(e.Socket);
+                            await session(stream,await Name(e.Socket));
+                        };
                         await listener.BindServiceNameAsync(provider.ServiceId.AsString(),SocketProtectionLevel.PlainSocket);
                         provider.StartAdvertising(listener,discoverable());
                         problem("");
