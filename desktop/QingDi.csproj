@@ -9,7 +9,7 @@
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>QingDi</AssemblyName>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 </Project>

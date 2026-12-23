@@ -17,7 +17,7 @@ function Run([string]$cmd, [string[]]$argv) {
 }
 $src=@(Get-ChildItem "$PSScriptRoot\phone\src" -Filter *.java -Recurse -File|ForEach-Object FullName)
 Run "$tools\aapt2.exe" @("compile","--dir","$PSScriptRoot\phone\res","-o","$work\res.zip")
-Run "$tools\aapt2.exe" @("link","-I",$jar,"-o","$work\base.apk","--manifest","$PSScriptRoot\phone\AndroidManifest.xml","--java","$work\gen","$work\res.zip")
+Run "$tools\aapt2.exe" @("link","-I",$jar,"-o","$work\base.apk","--manifest","$PSScriptRoot\phone\AndroidManifest.xml","--java","$work\gen","-A","$PSScriptRoot\phone\assets","$work\res.zip")
 $src+=Join-Path $work "gen\local\qingdi\app\R.java"
 Run "javac" (@("--release","11","-encoding","UTF-8","-classpath",$jar,"-d","$work\obj")+$src)
 Run "jar" @("cf","$work\code.jar","-C","$work\obj",".")

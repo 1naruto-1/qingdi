@@ -76,6 +76,7 @@ public final class Bridge extends Service implements Session.Host {
         return START_STICKY;
     }
 
+    void offer(Uri uri) { library.share(Collections.singletonList(uri)); }
     String computer() { return prefs.getString("pc","电脑"); }
     boolean online() { return online; }
     boolean paired() { return prefs.contains("peer"); }

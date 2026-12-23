@@ -164,6 +164,7 @@ partial class Main : Window {
             told=true;
         };
         Status("",false);
+        Helper.Watch(()=>Ui(()=>tray.ShowBalloonTip(3000,"轻递","QQ 文件提醒已开启，可以拔掉数据线",Forms.ToolTipIcon.None)));
         _=Bluetooth.Serve((s,name)=>link.Run(s,name,stop.Token),()=>!link.Paired,s=>Ui(()=>{problem=s;Status("",online);}),stop.Token);
     }
 

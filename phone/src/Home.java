@@ -22,7 +22,7 @@ public final class Home extends Activity {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> computers = new ArrayList<>();
     private LinearLayout body, codeBox, setupBox;
-    private TextView title, detail, code, dot;
+    private TextView title, detail, code, dot, qq;
     private Button connect, send, files, battery, other;
     private ArrayAdapter<String> names;
     private AlertDialog picker;
@@ -115,6 +115,7 @@ public final class Home extends Activity {
         text(more,"自动提醒",17,INK,0,true);
         text(more,"新照片、截图和下载的文件会在电脑上弹窗，点了复制或下载才传原文件。",14,GREY,6,false);
         text(more,"手机重启后也要自动连接，请在应用设置里打开「自启动」。",14,GREY,6,false);
+        qq = text(more,"",14,GREY,6,false);
         button(more,"应用设置",false,() -> open(Settings.ACTION_APPLICATION_DETAILS_SETTINGS));
         other = button(more,"换一台电脑",false,this::find);
         setContentView(scroll);
@@ -222,6 +223,8 @@ public final class Home extends Activity {
             files.setVisibility(all ? View.GONE : View.VISIBLE);
             battery.setVisibility(free ? View.GONE : View.VISIBLE);
             setupBox.setVisibility(all && free ? View.GONE : View.VISIBLE);
+            qq.setText(Inbox.ready(Home.this) ? "QQ 收到的文件也会提醒。手机重启后，请用数据线连一次电脑。"
+                : "要提醒 QQ 收到的文件，请打开 USB 调试，用数据线连一次电脑。");
             timer.postDelayed(this,500);
         }
     };
