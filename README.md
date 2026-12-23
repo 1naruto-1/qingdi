@@ -14,6 +14,7 @@
 - 默认保存到系统「下载」文件夹。设置里可改保存位置、开机自启、提醒类型和弹窗停留时间。
 - 传输中可取消；托盘右键可暂停弹窗。
 - 监听 DCIM、Pictures、Download、Documents、Movies、Music。其他位置的文件用「发送文件」或「分享 → 轻递」。
+- QQ 等应用会把收到的文件放在自己的私有目录（`Android/data`），Android 不允许其他应用读取，因此不会自动弹窗；存到公开的「下载」目录后才会提醒。
 
 ## 原理
 
@@ -25,5 +26,5 @@
 ## 构建
 
 - Windows：`build-desktop.ps1`（.NET 10 SDK，运行需要 .NET 10 桌面运行时）
-- Android：`build-phone.ps1`（JDK 17+，Android SDK 35，最低 Android 12）
+- Android：`build-phone.ps1`（JDK 17+，Android SDK 35，最低 Android 12）。签名密钥在 `%LOCALAPPDATA%\QingDiBuild`，丢失后新版无法覆盖安装
 - 测试：`tests/run.ps1`（使用合成文件，不访问相册和剪贴板）
