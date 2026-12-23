@@ -1,0 +1,10 @@
+/out/
+/build/
+**/bin/
+**/obj/
+*.p12
+*.jks
+*.keystore
+*.user
+*.apk
+*.idsig
