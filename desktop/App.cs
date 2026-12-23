@@ -49,24 +49,69 @@ sealed class Act(Action run) : ICommand {
     public void Execute(object? _)=>run();
 }
 
-sealed class Entry : INotifyPropertyChanged {
+abstract class Work : INotifyPropertyChanged {
     public event PropertyChangedEventHandler? PropertyChanged;
     long started;
+    CancellationTokenSource? job;
+    public string Note {get;protected set;}="";
+    public bool Busy=>job!=null;
+    public bool Idle=>job==null;
+    public double Progress {get;private set;}
+    public ICommand Cancel {get;}
+    protected Work()=>Cancel=new Act(()=>job?.Cancel());
+    protected void Refresh()=>PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(null));
+    public CancellationToken Begin(CancellationToken stop) {
+        job=CancellationTokenSource.CreateLinkedTokenSource(stop);
+        Progress=0;started=0;Note="等待传输…";
+        Refresh();
+        return job.Token;
+    }
+    public void Advance(long got,long total) {
+        if(job==null)return;
+        if(started==0)started=Environment.TickCount64;
+        long spent=Environment.TickCount64-started,left=spent*(total-got)/Math.Max(got,1)/1000;
+        Progress=(double)got/total;
+        Note=$"{got*100/total}%"+(spent<800?"":left>=60?$"  ·  约 {left/60+1} 分钟":$"  ·  约 {left+1} 秒");
+        Refresh();
+    }
+    public void End(string note){job?.Dispose();job=null;Note=note;Refresh();}
+}
+
+sealed class Batch : Work {
+    public List<Entry> Parts {get;}=[];
+    public string? Path {get;set;}
+    public string? Pdf {get;set;}
+    public bool Open=>Idle&&Path==null&&Pdf==null&&Parts.Count<50;
+    public string SaveText=>File.Exists(Path)?"打开位置":"全部下载";
+    public string PdfText=>File.Exists(Pdf)?"打开 PDF":"合成 PDF";
+    public ICommand Save {get;}
+    public ICommand Merge {get;}
+    public Batch(Entry first,Func<Batch,bool,Task> gather) {
+        Parts.Add(first);
+        Save=new Act(()=>gather(this,false));
+        Merge=new Act(()=>gather(this,true));
+    }
+    public void Add(Entry entry) {
+        Parts[^1].Batch=null;
+        Parts.Add(entry);
+        entry.Batch=this;
+        Note=$"这组 {Parts.Count} 张";
+        Refresh();
+    }
+}
+
+sealed class Entry : Work {
+    Batch? batch;
+    public Batch? Batch {get=>batch;set{batch=value;Refresh();}}
     public Item Item {get;}
     public string Name=>Item.Name;
     public string Kind {get;}
     public ImageSource? Thumb {get;}
-    public string Note {get;private set;}
-    public bool Busy=>Job!=null;
-    public bool Idle=>Job==null;
-    public double Progress {get;private set;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
-    public CancellationTokenSource? Job {get;private set;}
     public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
     public ICommand Copy {get;}
     public ICommand Save {get;}
-    public ICommand Cancel {get;}
     public Entry(Item item,Func<Entry,bool,Task> fetch) {
         Item=item;
         Kind=item.Image?"图片":item.Kind=='V'?"视频":System.IO.Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant() is {Length:>0 and <6} ext?ext:"文件";
@@ -74,24 +119,7 @@ sealed class Entry : INotifyPropertyChanged {
         try{Thumb=Images.Decode(item.Thumb,2000000);}catch{}
         Copy=new Act(()=>fetch(this,true));
         Save=new Act(()=>fetch(this,false));
-        Cancel=new Act(()=>Job?.Cancel());
     }
-    void Refresh()=>PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(null));
-    public CancellationToken Begin(CancellationToken stop) {
-        Job=CancellationTokenSource.CreateLinkedTokenSource(stop);
-        Progress=0;started=0;Note="等待传输…";
-        Refresh();
-        return Job.Token;
-    }
-    public void Advance(long got,long total) {
-        if(Job==null)return;
-        if(started==0)started=Environment.TickCount64;
-        long spent=Environment.TickCount64-started,left=spent*(total-got)/Math.Max(got,1)/1000;
-        Progress=(double)got/total;
-        Note=$"{got*100/total}%"+(spent<800?"":left>=60?$"  ·  约 {left/60+1} 分钟":$"  ·  约 {left+1} 秒");
-        Refresh();
-    }
-    public void End(string note){Job?.Dispose();Job=null;Note=note;Refresh();}
 }
 
 static class Images {
@@ -127,6 +155,7 @@ partial class Main : Window {
     TaskCompletionSource<bool>? answer;
     readonly Settings settings=Settings.Load();
     bool online,told,paused;
+    Entry? latest;
     string problem="",phone="";
 
     public Main() {
@@ -206,7 +235,8 @@ partial class Main : Window {
     }
 
     void Clear(object sender,RoutedEventArgs e) {
-        foreach(var entry in entries.Where(x=>x.Idle).ToArray())entries.Remove(entry);
+        foreach(var entry in entries.Where(x=>x.Idle&&x.Batch is not {Busy:true}).ToArray())entries.Remove(entry);
+        latest=null;
     }
     void Flip(object sender,RoutedEventArgs e) {
         bool options=!Options.IsVisible;
@@ -228,8 +258,15 @@ partial class Main : Window {
 
     void Add(Item item) {
         var entry=new Entry(item,Fetch);
+        if(item.Image) {
+            if(latest!=null&&item.Id-latest.Item.Id<=180000&&(latest.Batch??new Batch(latest,Gather)) is {Open:true} batch) {
+                batch.Add(entry);
+                notices.Find(x=>x.DataContext==latest&&latest.Idle&&!x.IsMouseOver)?.Close();
+            }
+            latest=entry;
+        }
         entries.Insert(0,entry);
-        if(entries.Count>24)entries.RemoveAt(24);
+        if(entries.Count>60)entries.RemoveAt(60);
         if(paused||!settings.Wants(item)||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-item.Id>120000)return;
         while(notices.Count>=3)notices[0].Close();
         var n=new Notice(this,settings.Seconds,entry);
@@ -244,42 +281,88 @@ partial class Main : Window {
         foreach(var n in Enumerable.Reverse(notices)){n.Left=area.Right-n.ActualWidth-10;n.Top=bottom-=n.ActualHeight;}
     }
 
+    async Task Perform(Work work,string failed,Func<Action<long,long>,CancellationToken,Task<string>> run) {
+        if(work.Busy)return;
+        var token=work.Begin(stop.Token);
+        try{work.End(await run((got,total)=>Ui(()=>work.Advance(got,total)),token));}
+        catch(OperationCanceledException){work.End("已取消");}
+        catch(IOException x){work.End(x.Message);}
+        catch(Exception){work.End(failed);}
+    }
+    static void Locate(string path)=>Process.Start("explorer.exe",$"/select,\"{path}\"");
+    static string Saved(string path)=>"已保存到 "+Path.GetFileName(Path.GetDirectoryName(path));
+
     async Task Fetch(Entry entry,bool copy) {
-        if(entry.Busy)return;
-        if(!copy&&File.Exists(entry.Path)){Process.Start("explorer.exe",$"/select,\"{entry.Path}\"");return;}
+        if(!copy&&File.Exists(entry.Path)){Locate(entry.Path);return;}
         uint before=GetClipboardSequenceNumber();
-        var token=entry.Begin(stop.Token);
-        void Progress(long got,long total)=>Ui(()=>entry.Advance(got,total));
-        try {
+        await Perform(entry,copy?"复制失败，请重试":"下载失败，请重试",async(progress,token)=>{
             if(copy&&entry.Item.Image) {
                 bool fetched=entry.Data==null;
-                if(fetched) {
-                    using var data=new MemoryStream();
-                    await link.Fetch(entry.Item,true,data,Progress,token);
-                    entry.Data=data.ToArray();
-                }
+                if(fetched)entry.Data=await Load(entry.Item,"COPY",progress,token);
                 var picture=await Task.Run(()=>Images.Decode(entry.Data!,52000000))??throw new IOException("图片过大，请下载原图");
                 if(fetched&&GetClipboardSequenceNumber()!=before)throw new IOException("剪贴板有新内容，再点一次即可复制");
                 await ToClipboard(()=>Clipboard.SetImage(picture));
             } else {
-                if(!File.Exists(entry.Path))entry.Path=await Save(entry.Item,Progress,token);
+                if(!File.Exists(entry.Path))entry.Path=await Save(entry.Item,progress,token);
                 if(copy)await ToClipboard(()=>Clipboard.SetFileDropList(new StringCollection{entry.Path!}));
             }
-            entry.End(copy?"已复制，可直接粘贴":"已保存到 "+Path.GetFileName(Path.GetDirectoryName(entry.Path)));
-        } catch(OperationCanceledException){entry.End("已取消");}
-        catch(IOException x){entry.End(x.Message);}
-        catch(Exception){entry.End(copy?"复制失败，请重试":"下载失败，请重试");}
+            return copy?"已复制，可直接粘贴":Saved(entry.Path!);
+        });
+    }
+
+    async Task Gather(Batch batch,bool pdf) {
+        if(pdf&&File.Exists(batch.Pdf)){Process.Start(new ProcessStartInfo(batch.Pdf){UseShellExecute=true});return;}
+        if(!pdf&&File.Exists(batch.Path)){Locate(batch.Path);return;}
+        await Perform(batch,pdf?"合成失败，请重试":"下载失败，请重试",async(progress,token)=>{
+            int count=batch.Parts.Count,step=0,lost=0;
+            void Part(long got,long total)=>progress(step*1000L+got*1000/total,count*1000L);
+            async Task Each(Func<Entry,Task> run) {
+                foreach(var part in batch.Parts) {
+                    try{await run(part);}catch(FileNotFoundException){lost++;}
+                    step++;
+                }
+                if(lost==count)throw new IOException("图片已不在手机上");
+            }
+            if(pdf) {
+                var first=DateTimeOffset.FromUnixTimeMilliseconds(batch.Parts[0].Item.Id).LocalDateTime;
+                batch.Pdf=await Store($"图片 {first:yyyy-MM-dd HHmm}.pdf",async file=>{
+                    var book=new Pdf(file);
+                    await Each(async part=>book.Add(await Load(part.Item,"PAGE",Part,token)));
+                    book.Finish();
+                });
+            } else {
+                string? last=null;
+                await Each(async part=>{
+                    if(!File.Exists(part.Path))part.Path=await Save(part.Item,Part,token);
+                    last=part.Path;
+                    if(part.Idle)part.End(Saved(part.Path));
+                });
+                batch.Path=last;
+            }
+            return (pdf?"已合成 ":"已保存 ")+$"{count-lost} 张"+(lost>0?$"，{lost} 张已不在手机上":"");
+        });
+    }
+
+    async Task<byte[]> Load(Item item,string mode,Action<long,long> progress,CancellationToken token) {
+        using var data=new MemoryStream();
+        await link.Fetch(item,mode,data,progress,token);
+        return data.ToArray();
     }
 
     async Task<string> Save(Item item,Action<long,long> progress,CancellationToken token) {
+        string path=await Store(item.Name,file=>link.Fetch(item,"SAVE",file,progress,token));
+        if(!item.Image)try{File.WriteAllText(path+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n");}catch(IOException){}
+        return path;
+    }
+
+    async Task<string> Store(string name,Func<Stream,Task> write) {
         string temp=Path.Combine(settings.Folder,Guid.NewGuid().ToString("N")+".part");
         FileStream file;
         try{Directory.CreateDirectory(settings.Folder);file=new FileStream(temp,FileMode.CreateNew);}
         catch(Exception){throw new IOException("保存位置无法写入，请在设置里更改");}
         try {
-            using(file)await link.Fetch(item,false,file,progress,token);
-            if(!item.Image)try{File.WriteAllText(temp+":Zone.Identifier","[ZoneTransfer]\r\nZoneId=3\r\n");}catch(IOException){}
-            return Local.Finish(temp,item.Name);
+            using(file)await write(file);
+            return Local.Finish(temp,name);
         } finally{File.Delete(temp);}
     }
 
@@ -305,10 +388,12 @@ partial class Notice : Window {
         Resources.MergedDictionaries.Add(main.Resources);
         Card.ContentTemplate=(DataTemplate)main.FindResource("Card");
         DataContext=entry;
-        timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle)Close();};
+        var batch=entry.Batch;
+        timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle&&batch is not {Busy:true})Close();};
         void Changed(object? s,PropertyChangedEventArgs e){timer.Stop();timer.Interval=TimeSpan.FromSeconds(Math.Min(seconds,5));timer.Start();}
         entry.PropertyChanged+=Changed;
-        Closed+=(_,_)=>{timer.Stop();entry.PropertyChanged-=Changed;};
+        if(batch!=null)batch.PropertyChanged+=Changed;
+        Closed+=(_,_)=>{timer.Stop();entry.PropertyChanged-=Changed;if(batch!=null)batch.PropertyChanged-=Changed;};
         timer.Start();
         Opacity=0;
         Loaded+=(_,_)=>BeginAnimation(OpacityProperty,new DoubleAnimation(1,TimeSpan.FromMilliseconds(160)));

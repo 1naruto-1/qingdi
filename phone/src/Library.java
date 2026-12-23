@@ -13,7 +13,7 @@ import java.util.*;
 
 final class Library {
     private static final Uri FILES = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-    private static final int LIMIT = 24;
+    private static final int LIMIT = 60;
     private final Context context;
     private final ContentResolver resolver;
     private final HandlerThread thread = new HandlerThread("QingDi-Library");
@@ -149,25 +149,29 @@ final class Library {
         return null;
     }
 
-    private File convert(Entry e) throws IOException {
+    private File convert(Entry e, boolean page) throws IOException {
         Bitmap b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver,e.uri),(decoder,info,source) -> {
             Size s = info.getSize();
-            if ((long)s.getWidth()*s.getHeight() > 50000000) throw new IllegalArgumentException();
+            double scale = page ? Math.min(1,2560.0/Math.max(s.getWidth(),s.getHeight())) : 1;
+            int w = Math.max(1,(int)(s.getWidth()*scale)), h = Math.max(1,(int)(s.getHeight()*scale));
+            if ((long)w*h > 52000000) throw new IllegalArgumentException();
+            decoder.setTargetSize(w,h);
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
         });
         File file = File.createTempFile("copy-",".jpg",context.getCacheDir());
-        try (OutputStream out = new FileOutputStream(file)) { b.compress(Bitmap.CompressFormat.JPEG,92,out); }
+        try (OutputStream out = new FileOutputStream(file)) { b.compress(Bitmap.CompressFormat.JPEG,page ? 85 : 92,out); }
         finally { b.recycle(); }
         return file;
     }
 
-    void fetch(Session session, long id, boolean copy) throws IOException {
+    void fetch(Session session, long id, String mode) throws IOException {
         Entry e = find(id);
         if (e == null) { session.send("ERR GONE"); return; }
         File temp = null;
         try {
             String type = resolver.getType(e.uri);
-            if (copy && e.kind == 'I' && !"image/jpeg".equals(type) && !"image/png".equals(type)) temp = convert(e);
+            boolean page = mode.equals("PAGE"), copy = mode.equals("COPY") && e.kind == 'I';
+            if (page || copy && !"image/jpeg".equals(type) && !"image/png".equals(type)) temp = convert(e,page);
             try (ParcelFileDescriptor file = temp == null ? resolver.openFileDescriptor(e.uri,"r")
                     : ParcelFileDescriptor.open(temp,ParcelFileDescriptor.MODE_READ_ONLY);
                  InputStream in = new FileInputStream(file.getFileDescriptor())) {

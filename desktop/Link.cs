@@ -76,7 +76,8 @@ sealed class Download {
         if(Environment.TickCount64-shown>=100||got==total){shown=Environment.TickCount64;progress(got,total);}
         if(got==total)done.TrySetResult();
     }
-    public void Fail(string reason)=>done.TrySetException(new IOException(reason));
+    public void Fail(string reason)=>Fail(new IOException(reason));
+    public void Fail(IOException reason)=>done.TrySetException(reason);
 }
 
 sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state,Func<string,Task<bool>> confirm,Action<Item> arrived) {
@@ -178,17 +179,17 @@ sealed class Link(Identity? peer,Action<Identity> save,Action<string,bool> state
                     var part=await Bytes(tls,int.Parse(p[1]),16384,stop);
                     target()?.Add(part);
                     break;
-                case "ERR":target()?.Fail(p[1] switch {"GONE"=>"文件已不在手机上","SIZE"=>"无法读取文件大小",_=>"手机读取文件失败"});break;
+                case "ERR":target()?.Fail(p[1] switch {"GONE"=>new FileNotFoundException("文件已不在手机上"),"SIZE"=>new IOException("无法读取文件大小"),_=>new IOException("手机读取文件失败")});break;
                 default:throw new InvalidDataException();
             }
             if(target() is {Done.IsCompleted:true}&&tls!=channel)return;
         }
     }
 
-    public async Task Fetch(Item item,bool copy,Stream file,Action<long,long> progress,CancellationToken stop) {
+    public async Task Fetch(Item item,string mode,Stream file,Action<long,long> progress,CancellationToken stop) {
         await fetching.WaitAsync(stop);
         try {
-            string request=(copy?"COPY ":"SAVE ")+item.Id;
+            string request=mode+" "+item.Id;
             foreach(var ip in item.Lan)
                 if(await Direct(ip,request,file,progress,stop))return;
             for(int i=0;channel==null&&i<100;i++)await Task.Delay(100,stop);

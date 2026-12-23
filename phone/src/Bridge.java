@@ -128,9 +128,9 @@ public final class Bridge extends Service implements Session.Host {
         library.follow(session,after);
     }
 
-    @Override public void fetch(Session session, long id, boolean copy) throws IOException {
+    @Override public void fetch(Session session, long id, String mode) throws IOException {
         wake.acquire(1800000);
-        try { library.fetch(session,id,copy); }
+        try { library.fetch(session,id,mode); }
         finally { wake.release(); }
     }
 

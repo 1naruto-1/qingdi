@@ -36,6 +36,7 @@ public final class Peer implements Session.Host {
         tls.init(keys.getKeyManagers(),null,null);
         certificate = store.getCertificate("test").getEncoded();
         Files.write(Path.of("image"),image);
+        Files.write(Path.of("preview"),preview);
         Files.write(Path.of("archive"),archive);
         new Thread(() -> accept(lan)).start();
         Files.writeString(Path.of("port.tmp"),""+control.getLocalPort());
@@ -77,7 +78,7 @@ public final class Peer implements Session.Host {
         if (after < 47) item(s,47,"F","中断.zip",archive.length,"-",new byte[0]);
     }
 
-    @Override public void fetch(Session s, long id, boolean copy) throws IOException {
+    @Override public void fetch(Session s, long id, String mode) throws IOException {
         if (id == 45) { s.send("ERR GONE"); return; }
         if (id == 47) { s.send("DATA 900"); s.send("PART 5",new byte[5],5); s.close(); return; }
         if (id == 46) {
@@ -87,7 +88,7 @@ public final class Peer implements Session.Host {
             return;
         }
         if (id == 42) new Thread(() -> item(s,48,"F","传输中到达.txt",5,"-",new byte[0])).start();
-        byte[] data = id == 42 ? image : archive;
+        byte[] data = mode.equals("PAGE") ? preview : id == 42 ? image : archive;
         s.stream(new ByteArrayInputStream(data),data.length);
     }
 

@@ -8,7 +8,7 @@ final class Session implements Closeable {
     interface Host {
         boolean authorize(String command) throws Exception;
         void follow(Session session, long after);
-        void fetch(Session session, long id, boolean copy) throws IOException;
+        void fetch(Session session, long id, String mode) throws IOException;
     }
 
     private static final int CHUNK = 15000;
@@ -36,8 +36,7 @@ final class Session implements Closeable {
             long id = Long.parseLong(request[1]);
             switch (request[0]) {
                 case "FROM": host.follow(this,id); break;
-                case "COPY": host.fetch(this,id,true); break;
-                case "SAVE": host.fetch(this,id,false); break;
+                case "COPY": case "PAGE": case "SAVE": host.fetch(this,id,request[0]); break;
                 default: return;
             }
         }
