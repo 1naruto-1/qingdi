@@ -52,3 +52,24 @@ foreach(int round in new[]{0,1,2}){
 Check(!Local.FileLabel(@"..\a.exe",false).Contains('\\')&&Local.FileLabel("x.exe",false).EndsWith(".download"),"path");
 Check(!Local.IsPrivate(IPAddress.Parse("1.1.1.1"))&&Local.IsPrivate(IPAddress.Parse("192.168.137.3")),"LAN only");
 Console.WriteLine("PASS filename and IP validation");
+
+// Passive (phone-dials-PC) session test
+{
+    Item? item=null; string lastState=""; byte[]? got=null;
+    using var done=new ManualResetEventSlim();
+    using var link=new Link(IPAddress.Any,null,
+        (s,ok)=>{lastState=s;}, it=>{item=it;},
+        (req,img,msg)=>{got=img;done.Set();}, _=>{},port:41987,save:_=>{},directory:Path.GetFullPath("downloads"),passive:true);
+    link.Start();
+    Thread.Sleep(500);
+    var ps=System.Diagnostics.Process.Start("java",new[]{"-cp",".","local.qingdi.app.PeerDial","41987"})!;
+    try {
+        var sw=System.Diagnostics.Stopwatch.StartNew();
+        while(item==null&&sw.ElapsedMilliseconds<8000)Thread.Sleep(30);
+        Check(item!=null&&item.Name=="反向连接.png","passive preview missing: "+lastState);
+        link.Fetch(new Request(item!,true,0));
+        Check(done.Wait(6000)&&got!=null&&got.Length==180000,"passive fetch failed: "+lastState);
+        Check(ps.WaitForExit(6000)&&ps.ExitCode==0,"PeerDial exit failed; PC state="+lastState);
+        Console.WriteLine("PASS passive phone->PC TCP connect with PC TLS client auth, preview and on-demand download");
+    } finally { if(!ps.HasExited) ps.Kill(); }
+}

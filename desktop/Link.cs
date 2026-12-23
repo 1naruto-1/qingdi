@@ -34,7 +34,7 @@ static class Local {
     public static void Forget() => File.Delete(FileName);
     public static bool IsPrivate(IPAddress ip) {
         var b=ip.GetAddressBytes();
-        return b.Length==4 && (b[0]==10 || b[0]==192&&b[1]==168 || b[0]==172&&b[1]>=16&&b[1]<32);
+        return IPAddress.IsLoopback(ip) || (b.Length==4 && (b[0]==10 || b[0]==192&&b[1]==168 || b[0]==172&&b[1]>=16&&b[1]<32));
     }
     public static string FileLabel(string name,bool image) {
         foreach(char c in Path.GetInvalidFileNameChars()) name=name.Replace(c,'_');
@@ -71,16 +71,18 @@ sealed class Link : IDisposable {
     Identity? peer;
     Request? request;
     volatile TcpClient? connection;
+    TcpListener? listener;
+    readonly bool passive;
     long cursor;
     readonly int port;
     readonly Action<Identity> save;
     readonly string directory;
     public Link(IPAddress ip,Identity? peer,Action<string,bool> state,Action<Item> arrived,
         Action<Request,byte[]?,string> finished,Action<string> progress,long cursor=0,
-        int port=41826,Action<Identity>? save=null,string? directory=null) {
+        int port=41826,Action<Identity>? save=null,string? directory=null,bool passive=false) {
         this.ip=ip;this.peer=peer;this.state=state;this.arrived=arrived;
         this.finished=finished;this.progress=progress;this.cursor=cursor;this.port=port;this.save=save??Local.Save;
-        this.directory=directory??Downloads;
+        this.directory=directory??Downloads;this.passive=passive;
     }
     public void Start() => Task.Run(Run);
     public void Fetch(Request req) {
@@ -89,6 +91,7 @@ sealed class Link : IDisposable {
     public void Dispose() {
         lock(gate) stop.Cancel();
         connection?.Dispose();
+        try { listener?.Stop(); } catch {}
     }
     void End(Request req,byte[]? image,string message) {
         lock(gate) request=null;
@@ -96,12 +99,13 @@ sealed class Link : IDisposable {
     }
 
     void Run() {
+        if (passive) { RunListener(); return; }
         while(!stop.IsCancellationRequested) {
             string reason;
             bool retry=peer!=null;
-            try { Session();return; }
+            try { ConnectOnce(); return; }
             catch(AuthenticationException) {reason="证书不匹配或握手失败，请核对手机地址";retry=false;}
-            catch(UnauthorizedAccessException) {reason="手机未授权或本机文件无权限";retry=false;}
+            catch(UnauthorizedAccessException) {reason="手机未授权，请在手机上开启配对";retry=false;}
             catch(CryptographicException) {reason="配对信息保存失败";retry=false;}
             catch(Exception) {reason="暂时连不上，请检查地址和手机服务";}
             if(stop.IsCancellationRequested) break;
@@ -112,6 +116,55 @@ sealed class Link : IDisposable {
             if(!retry || stop.Token.WaitHandle.WaitOne(3000)) return;
         }
     }
+
+    void ConnectOnce() {
+        using var tcp=new TcpClient {NoDelay=true,ReceiveTimeout=12000,SendTimeout=6000};
+        connection=tcp;
+        try {
+            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+            deadline.CancelAfter(5500);
+            tcp.ConnectAsync(ip,port,deadline.Token).AsTask().GetAwaiter().GetResult();
+            Session(tcp);
+        } finally {
+            if(ReferenceEquals(connection,tcp))connection=null;
+        }
+    }
+
+    void RunListener() {
+        var host=new TcpListener(IPAddress.Any,port);
+        listener=host;
+        try {
+            host.Start(4);
+            state("监听已开启 · 请在手机点「手机主动连电脑」",false);
+            while(!stop.IsCancellationRequested) {
+                TcpClient tcp;
+                try { tcp=host.AcceptTcpClient(); }
+                catch when(stop.IsCancellationRequested || !host.Server.IsBound) { break; }
+                tcp.NoDelay=true;tcp.ReceiveTimeout=12000;tcp.SendTimeout=6000;
+                if(tcp.Client.RemoteEndPoint is IPEndPoint remote && !Local.IsPrivate(remote.Address)) {
+                    tcp.Dispose();continue;
+                }
+                connection=tcp;
+                string why="与手机的连接已断开 · 等待手机重连";
+                try { Session(tcp); }
+                catch(AuthenticationException) {why="证书不匹配或握手失败，请核对手机地址";}
+                catch(UnauthorizedAccessException) {why="手机未授权或配对未完成 · 等待重试";}
+                catch(CryptographicException) {why="配对记录保存失败";}
+                catch(Exception ex) {why="连接中断 · "+ex.GetType().Name;}
+                finally {
+                    if(ReferenceEquals(connection,tcp))connection=null;
+                    try{tcp.Dispose();}catch{}
+                }
+                Request? req;
+                lock(gate) req=request;
+                if(req!=null)End(req,null,"传输中断，请重试");
+                if(!stop.IsCancellationRequested)state(why,false);
+            }
+        } catch(Exception ex) {
+            if(!stop.IsCancellationRequested)state("监听启动失败："+ex.Message,false);
+        }
+    }
+
     static string Read(Stream stream) {
         var b=new StringBuilder();
         while(b.Length<1024) {
@@ -126,12 +179,8 @@ sealed class Link : IDisposable {
         stream.Write(Encoding.ASCII.GetBytes(msg+"\n"));
         stream.Flush();
     }
-    void Session() {
-        using var tcp=new TcpClient {NoDelay=true,ReceiveTimeout=12000,SendTimeout=6000};
-        connection=tcp;
-        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-        deadline.CancelAfter(5500);
-        tcp.ConnectAsync(ip,port,deadline.Token).AsTask().GetAwaiter().GetResult();
+    void Session(TcpClient tcp) {
+        string peerLabel=(tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString()??ip.ToString();
         byte[] cert=[];
         using var tls=new SslStream(tcp.GetStream(),false,(_,remote,_,_)=>{
             if(remote==null)return false;
@@ -159,7 +208,7 @@ sealed class Link : IDisposable {
             peer=updated;
         }
         tls.ReadTimeout=22000;
-        state("已连接  ·  "+ip+"  ·  加密直传",true);
+        state("已连接  ·  "+peerLabel+"  ·  加密直传",true);
         while(!stop.IsCancellationRequested) {
             Request? req;
             lock(gate) req=request;

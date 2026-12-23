@@ -15,7 +15,7 @@ namespace QingDi;
 sealed class Direct : IDisposable {
     readonly Window host;
     readonly Action<string> status;
-    readonly Action<string> ready;
+    readonly Action<string,string> ready;
     readonly WiFiDirectAdvertisementPublisher publisher = new();
     readonly WiFiDirectConnectionListener listener = new();
     readonly DispatcherTimer timer = new(){Interval=TimeSpan.FromSeconds(2)};
@@ -25,7 +25,7 @@ sealed class Direct : IDisposable {
     bool busy, closed;
     int changed;
     public bool Active=>!closed;
-    public Direct(Window host,Action<string> status,Action<string> ready) {
+    public Direct(Window host,Action<string> status,Action<string,string> ready) {
         this.host=host;this.status=status;this.ready=ready;
         publisher.StatusChanged+=OnStatus;
         listener.ConnectionRequested+=OnRequest;
@@ -80,16 +80,24 @@ sealed class Direct : IDisposable {
                     "轻递 · 直连请求",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes || closed)return;
                 if((DateTime.UtcNow-time).TotalSeconds>50) {status("邀请已过期，请重新邀请");return;}
                 status("正在协商直连，请保持校园网连接");
-                if(!info.Pairing.IsPaired) {
+                var paired=!closed && (info.Pairing.IsPaired || await AepPaired(info.Id));
+                if(!closed && !paired) {
                     var args=new WiFiDirectConnectionParameters();
-                    args.PreferenceOrderedConfigurationMethods.Add(WiFiDirectConfigurationMethod.PushButton);
+                    var kinds=DevicePairingKinds.ConfirmOnly|DevicePairingKinds.DisplayPin|DevicePairingKinds.ProvidePin;
                     var custom=info.Pairing.Custom;
                     void Accept(DeviceInformationCustomPairing _,DevicePairingRequestedEventArgs ev) {
-                        if(!closed&&ev.PairingKind==DevicePairingKinds.ConfirmOnly)ev.Accept();
+                        using(ev.GetDeferral()){
+                            if(closed)return;
+                            var kind=ev.PairingKind;
+                            if(kind==DevicePairingKinds.ConfirmOnly || kind==DevicePairingKinds.DisplayPin){
+                                host.Dispatcher.InvokeAsync(()=>{if(!closed)status("配对协商通过："+kind);});
+                                ev.Accept();
+                            } else host.Dispatcher.InvokeAsync(()=>{if(!closed)status("手机请求了暂不支持的配对方式："+kind);});
+                        }
                     }
                     custom.PairingRequested+=Accept;
                     try {
-                        var result=await custom.PairAsync(DevicePairingKinds.ConfirmOnly,DevicePairingProtectionLevel.Default,args);
+                        var result=await custom.PairAsync(kinds,DevicePairingProtectionLevel.Default,args);
                         if(result.Status is not (DevicePairingResultStatus.Paired or DevicePairingResultStatus.AlreadyPaired)) {
                             if(!closed)status("未完成直连配对："+result.Status);return;
                         }
@@ -108,14 +116,25 @@ sealed class Direct : IDisposable {
                     string? addr=device.GetConnectionEndpointPairs().Select(p=>p.RemoteHostName?.CanonicalName)
                         .FirstOrDefault(s=>IPAddress.TryParse(s,out var ip)&&Local.IsPrivate(ip));
                     if(addr!=null) {
-                        status("WLAN 直连已建立  ·  "+addr);
-                        ready(addr);return;
+                        string? local=device.GetConnectionEndpointPairs().Select(p=>p.LocalHostName?.CanonicalName)
+                            .FirstOrDefault(x=>IPAddress.TryParse(x,out var ip)&&Local.IsPrivate(ip));
+                        status("WLAN 直连已建立  ·  本机 "+(local??"192.168.137.1"));
+                        ready(local??"192.168.137.1",addr);return;
                     }
                 }
                 if(!closed&&device!=null)status("请在手机打开轻递，填写显示的直连地址");
             } catch(Exception ex) {if(!closed)status($"直连失败 · 0x{ex.HResult:X8}");}
             finally {busy=false;}
         }
+    }
+    static async Task<bool> AepPaired(string id) {
+        try {
+            const string addrKey="System.Devices.Aep.DeviceAddress";
+            var info=await DeviceInformation.CreateFromIdAsync(id,new[]{addrKey});
+            if(info==null || !info.Properties.TryGetValue(addrKey,out object? raw) || raw is not string addr || string.IsNullOrWhiteSpace(addr))return false;
+            var devices=await DeviceInformation.FindAllAsync("System.Devices.Aep.DeviceAddress:=\""+addr+"\"",null,DeviceInformationKind.Device);
+            return devices.Count>0;
+        } catch {return false;}
     }
     void OnChanged(WiFiDirectDevice d,object e) {
         host.Dispatcher.InvokeAsync(()=>{

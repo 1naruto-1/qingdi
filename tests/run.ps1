@@ -5,7 +5,8 @@ New-Item -ItemType Directory -Path $path -Force|Out-Null
 Push-Location $path
 try{
     $env:QD_TEST_PASS=[guid]::NewGuid().ToString('N')
-    javac --release 11 -encoding UTF-8 -d . "$project\phone\src\Wire.java" "$PSScriptRoot\Peer.java"
+    $files=@("$project\phone\src\Wire.java","$PSScriptRoot\Peer.java","$PSScriptRoot\PeerDial.java")
+    javac --release 11 -encoding UTF-8 -d . $files
     if($LASTEXITCODE){throw 'Java failed'}
     keytool -genkeypair -alias test -dname CN=localhost -keystore mock.p12 -keyalg RSA -validity 1 -storepass:env QD_TEST_PASS
     if($LASTEXITCODE){throw 'Test certificate unavailable'}
@@ -21,10 +22,12 @@ try{
     if(!$p.WaitForExit(5000)){throw "Peer timeout"}
     if($p.ExitCode -ne 0){throw "Peer exited $($p.ExitCode)"}
     if(!(Test-Path done)){throw "Peer did not finish"}
+    if(!(Test-Path done-dial)){throw "PeerDial did not complete"}
+    Remove-Item -Force -ErrorAction SilentlyContinue done-dial
     "PASS Java TLS peer confirmed complete"
 }finally{
     if($p -and !$p.HasExited){$p.Kill();$p.WaitForExit()}
     Remove-Item Env:QD_TEST_PASS -ErrorAction SilentlyContinue
     Pop-Location
-    Remove-Item -Recurse -Force -LiteralPath $path
+    Start-Sleep -Milliseconds 300;Remove-Item -Recurse -Force -LiteralPath $path -ErrorAction SilentlyContinue
 }

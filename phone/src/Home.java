@@ -74,9 +74,27 @@ public final class Home extends Activity {
             if(Bridge.live!=null)stopService(new Intent(this,Bridge.class)); else begin();
         });
         pair=button(panel,"允许新电脑配对",false,v->{Bridge s=Bridge.live;if(s!=null)s.enablePair();});
+        final EditText pcInput=new EditText(this);
+        pcInput.setSingleLine(true);
+        pcInput.setHint("电脑 IP（Wi-Fi Direct 默认 192.168.137.1）");
+        pcInput.setText(getSharedPreferences("private",MODE_PRIVATE).getString("pcip","192.168.137.1"));
+        pcInput.setTextSize(16);pcInput.setTextColor(INK);
+        pcInput.setBackground(shape(0xffeaf3ef,12));
+        pcInput.setPadding(px(14),0,px(14),0);
+        LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(-1,px(50));ep.topMargin=px(14);
+        panel.addView(pcInput,ep);
+        button(panel,"手机主动连电脑（直连推荐）",false,v->{
+            String ip=pcInput.getText().toString().trim();
+            if(!Bridge.validIpv4(ip)){Toast.makeText(this,"请填正确的电脑 IPv4 地址",Toast.LENGTH_SHORT).show();return;}
+            Bridge s=Bridge.live;
+            if(s==null){Toast.makeText(this,"请先点上方「开启轻递」",Toast.LENGTH_SHORT).show();return;}
+            s.requestDial(ip);
+            pcInput.clearFocus();
+            Toast.makeText(this,"正在主动连接电脑 "+ip+"，并在手机核对配对码",Toast.LENGTH_LONG).show();
+        });
         LinearLayout guide=card();
         text(guide,"连接方式",18,INK,0,true);
-        text(guide,"手机热点：电脑点「使用热点地址」。\n校园网隔离：电脑点「开启直连」，在手机 WLAN 直连里选择电脑，确认后使用上方的直连地址。若提示要断开校园网，请取消。",14,GREY,8,false);
+        text(guide,"校园网隔离推荐：电脑点「开启直连」，手机在 WLAN 直连里选择电脑并允许，然后回到本页点「手机主动连电脑」（默认地址 192.168.137.1）。若系统提示要断开校园网，请取消。\n\n局域网或手机热点互通时：电脑直接输入上方「无线」地址点「连接手机」即可。",14,GREY,8,false);
         button(guide,"打开 WLAN 设置",false,v->startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
         text(guide,"只监听开启后新拍的照片、截图和下载的图片。要发送其他文件，在文件管理中选择「分享 → 轻递」。不会同步整个相册。",14,GREY,14,false);
         forget=button(guide,"解除电脑配对",false,v->new AlertDialog.Builder(this)

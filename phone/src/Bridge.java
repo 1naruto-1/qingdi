@@ -28,6 +28,9 @@ public final class Bridge extends Service {
     private Library library;
     private PowerManager.WakeLock wake;
     private byte[] certificate;
+    private SSLContext tls;
+    private volatile boolean dialLoopOn;
+    private volatile String dialTarget = "";
     private volatile String pin;
     private long pairingUntil;
     private String candidate;
@@ -52,8 +55,11 @@ public final class Bridge extends Service {
             if (pm != null) { wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qingdi:bridge"); wake.acquire(); }
         } catch (RuntimeException ignored) {}
         live = this;
+        dialTarget = prefs.getString("pcip","");
+        dialLoopOn = prefs.getBoolean("dial",false);
         status = "正在启动…";
         new Thread(this::listen,"QingDi-TLS").start();
+        new Thread(this::dialLoop,"QingDi-Dial").start();
     }
 
     @Override public int onStartCommand(Intent i, int flags, int id) {
@@ -95,7 +101,7 @@ public final class Bridge extends Service {
         String token = command.substring(5);
         String proof = Wire.hash(new byte[0], token);
         if (command.startsWith("AUTH ")) return Wire.same(proof,prefs.getString("peer",""));
-        if (closed || !visible || paired() || seconds()==0 || candidate != null || approved != null) return false;
+        if (closed || paired() || seconds()==0 || candidate != null || approved != null) return false;
         candidate = proof;
         pin = Wire.hash(certificate,token).substring(0,12);
         long end = Math.min(pairingUntil,SystemClock.elapsedRealtime()+60000);
@@ -113,7 +119,8 @@ public final class Bridge extends Service {
         }
     }
 
-    private SSLContext identity() throws Exception {
+    private synchronized SSLContext identity() throws Exception {
+        if (tls != null) return tls;
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         String alias = "qingdi-server";
@@ -133,7 +140,44 @@ public final class Bridge extends Service {
         km.init(store,null);
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(km.getKeyManagers(),null,null);
+        this.tls = tls;
         return tls;
+    }
+
+    static boolean validIpv4(String ip) {
+        if (ip == null || !ip.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
+        for (String part : ip.split("\\.")) {
+            if (Integer.parseInt(part) > 255) return false;
+        }
+        return true;
+    }
+
+    synchronized void requestDial(String ip) {
+        if (!validIpv4(ip)) return;
+        dialTarget = ip;
+        dialLoopOn = true;
+        prefs.edit().putString("pcip",ip).putBoolean("dial",true).apply();
+        if (!paired()) pairingUntil = SystemClock.elapsedRealtime()+150000;
+        notifyAll();
+    }
+
+    private void dialLoop() {
+        while (!closed) {
+            String target = dialLoopOn ? dialTarget : "";
+            if (target.isEmpty() || current != null || (!paired() && seconds() <= 0)) {
+                try { Thread.sleep(1800); } catch(InterruptedException ignored) { return; }
+                continue;
+            }
+            try {
+                SSLContext ctx = identity();
+                SSLSocket s = (SSLSocket)ctx.getSocketFactory().createSocket();
+                s.setUseClientMode(false);
+                s.connect(new InetSocketAddress(target,Wire.PORT),2600);
+                handle(s);
+            } catch (Exception ignored) {
+                try { Thread.sleep(3000); } catch(InterruptedException interrupted) { return; }
+            }
+        }
     }
 
     private void listen() {
@@ -145,7 +189,7 @@ public final class Bridge extends Service {
             status = "等待电脑连接";
             while (!closed) {
                 SSLSocket s = (SSLSocket)host.accept();
-                if (closed || !s.getInetAddress().isSiteLocalAddress() || (!paired() && (!visible || seconds()==0))) {
+                if (closed || !(s.getInetAddress().isSiteLocalAddress() || s.getInetAddress().isLinkLocalAddress()) || (!paired() && seconds()==0)) {
                     close(s); continue;
                 }
                 sockets.add(s);
@@ -160,7 +204,9 @@ public final class Bridge extends Service {
         }
     }
 
-    private void serve(SSLSocket s) {
+    private void serve(SSLSocket s) { handle(s); }
+
+    private void handle(SSLSocket s) {
         try (SSLSocket socket = s) {
             socket.setSoTimeout(6500);
             socket.setTcpNoDelay(true);

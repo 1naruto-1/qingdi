@@ -77,8 +77,17 @@ partial class Main : Window {
             if(direct?.Active==true) {
                 direct.Dispose();Wfd.Content="开启直连";Tip.Text="直连已关闭";Cancel();return;
             }
+            var existing=NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n=>
+                n.OperationalStatus==OperationalStatus.Up && n.Description.Contains("Wi-Fi Direct") &&
+                n.GetIPProperties().UnicastAddresses.Any(a=>Local.IsPrivate(a.Address)));
+            if(existing!=null) {
+                var ip=existing.GetIPProperties().UnicastAddresses.First(a=>Local.IsPrivate(a.Address)).Address.ToString();
+                Wfd.Content="结束直连";
+                StartListener(ip);
+                return;
+            }
             direct=new Direct(this,s=>{Tip.Text=s;Wfd.Content=direct?.Active==true?"结束直连":"开启直连";},
-                address=>{Address.Text=address;StartLink();});
+                (local,remote)=>{Address.Text=remote;StartListener(local);});
             direct.Start();
         } catch(Exception ex) {
             direct?.Dispose();Wfd.Content="开启直连";Tip.Text=$"Windows 暂时无法开启直连 · 0x{ex.HResult:X8}";
@@ -94,8 +103,22 @@ partial class Main : Window {
         epoch++;link?.Dispose();link=null;online=busy=false;
         State.Text="未连接";notice?.Progress("连接已断开",false);
     }
-    void Disconnect(object sender,RoutedEventArgs e)=>Cancel();
+    void Disconnect(object sender,RoutedEventArgs e){Cancel();Wfd.Content="开启直连";}
     void Connect(object sender,RoutedEventArgs e)=>StartLink();
+    void StartListener(string local){
+        Identity? peer;try{peer=Local.Load();}catch{peer=null;}
+        Cancel();
+        State.Text="监听已开启 · 等待手机连接电脑…";
+        Tip.Text=$"直连已通 · 在手机轻递点「手机主动连电脑」，地址填 {local}（默认已填好）";
+        int attempt=epoch;
+        void Ui(Action action)=>Dispatcher.InvokeAsync(()=>{if(!exiting&&attempt==epoch)action();});
+        link=new Link(IPAddress.Any,peer,
+            (s,ok)=>Ui(()=>{State.Text=s;online=ok;}),
+            item=>Ui(()=>Add(item)),
+            (req,data,msg)=>Ui(()=>Complete(req,data,msg,attempt)),
+            s=>Ui(()=>Feedback(s,true)),last,passive:true);
+        link.Start();
+    }
     void StartLink(){
         if(!IPAddress.TryParse(Address.Text.Trim(),out var ip) || !Local.IsPrivate(ip) || ip.ToString()!=Address.Text.Trim()) {
             Tip.Text="请填写手机上的内网 IPv4 地址，例如 192.168.137.247";return;
