@@ -83,9 +83,9 @@
   <DataTemplate x:Key="Row">
    <StackPanel Margin="0,5">
     <DockPanel>
-     <Border Width="50" Height="50" Background="#EDF3F1" CornerRadius="8" Margin="0,0,11,0">
+     <Button Width="50" Height="50" Background="#EDF3F1" Padding="0" Margin="0,0,11,0" Command="{Binding Look}" ToolTip="{Binding LookText}">
       <Grid><TextBlock Text="{Binding Kind}" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="34" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
-     </Border>
+     </Button>
      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center" Visibility="{Binding Idle,Converter={StaticResource Shown}}">
       <Button Content="复制" Style="{StaticResource Primary}" FontSize="13" Padding="11,6" Margin="0,0,6,0" Command="{Binding Copy}"/>
       <Button Content="{Binding SaveShort}" FontSize="13" Padding="11,6" Margin="0" Command="{Binding Save}"/>
@@ -103,9 +103,9 @@
   <DataTemplate x:Key="Card">
    <StackPanel>
    <DockPanel>
-    <Border Width="84" Height="84" Background="#EDF3F1" CornerRadius="9" Margin="0,0,13,0">
+    <Button Width="84" Height="84" Background="#EDF3F1" Padding="0" Margin="0,0,13,0" Command="{Binding Look}" ToolTip="{Binding LookText}">
      <Grid><TextBlock Text="{Binding Kind}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="56" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
-    </Border>
+    </Button>
     <StackPanel VerticalAlignment="Center">
      <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
      <TextBlock Text="{Binding Note}" Margin="0,4,0,9" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="#5F7C77"/>

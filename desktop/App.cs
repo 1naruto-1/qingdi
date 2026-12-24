@@ -31,7 +31,9 @@ static class Program {
             var notice=new Notice(main);
             main.Measure(new Size(500,640));
             foreach(string name in new[]{"test.png","test.pdf"}) {
-                notice.Add(new Entry(new Item(1,'F',name,1,[],[]),(_,_)=>Task.CompletedTask),12);
+                var entry=new Entry(new Item(1,'F',name,1,[],[]),(_,_)=>Task.CompletedTask,_=>Task.CompletedTask);
+                notice.Add(entry,12);
+                new Viewer(main,entry).Measure(new Size(800,600));
                 notice.Measure(new Size(420,600));
             }
             return 0;
@@ -115,17 +117,22 @@ sealed class Entry : Work {
     public long Due {get;set;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
+    public byte[]? View {get;set;}
+    public bool Tall=>Thumb!=null&&Thumb.Height>Thumb.Width*2.5;
+    public string LookText=>Item.Image?"预览":File.Exists(Path)?"打开":"下载并打开";
     public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
-    public string SaveShort=>File.Exists(Path)?"打开":"下载";
+    public string SaveShort=>File.Exists(Path)?"位置":"下载";
+    public ICommand Look {get;}
     public ICommand Copy {get;}
     public ICommand Save {get;}
-    public Entry(Item item,Func<Entry,bool,Task> fetch) {
+    public Entry(Item item,Func<Entry,bool,Task> fetch,Func<Entry,Task> look) {
         Item=item;
         Kind=item.Image?"图片":item.Kind=='V'?"视频":System.IO.Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant() is {Length:>0 and <6} ext?ext:"文件";
         Note=$"{DateTimeOffset.FromUnixTimeMilliseconds(item.Id).LocalDateTime:HH:mm}  ·  {Local.Size(item.Size)}";
         try{Thumb=Images.Decode(item.Thumb,2000000);}catch{}
         if(Thumb==null)try{Icon=Images.Icon(item.Name);}catch{}
         if(Thumb!=null||Icon!=null)Kind="";
+        Look=new Act(()=>look(this));
         Copy=new Act(()=>fetch(this,true));
         Save=new Act(()=>fetch(this,false));
     }
@@ -188,6 +195,7 @@ partial class Main : Window {
     bool online,told,paused;
     Entry? latest;
     Notice? notice;
+    Viewer? viewer;
     string problem="",phone="";
 
     public Main() {
@@ -289,7 +297,7 @@ partial class Main : Window {
     }
 
     void Add(Item item) {
-        var entry=new Entry(item,Fetch);
+        var entry=new Entry(item,Fetch,Look);
         if(item.Image) {
             if(latest!=null&&item.Id-latest.Item.Id<=180000&&latest.Scan==entry.Scan&&latest.Batch is null or {Open:true}) {
                 if(latest!.Batch==null)new Batch(Gather).Add(latest);
@@ -318,6 +326,10 @@ partial class Main : Window {
         catch(Exception){work.End(failed);}
     }
     static void Locate(string path)=>Process.Start("explorer.exe",$"/select,\"{path}\"");
+    static void Launch(string path) {
+        try{Process.Start(new ProcessStartInfo(path){UseShellExecute=true});}
+        catch(Win32Exception x){if(x.NativeErrorCode!=1223)Locate(path);}
+    }
     static string Saved(string path)=>"已保存到 "+Path.GetFileName(Path.GetDirectoryName(path));
 
     async Task Fetch(Entry entry,bool copy) {
@@ -338,8 +350,29 @@ partial class Main : Window {
         });
     }
 
+    async Task Look(Entry entry) {
+        if(!entry.Item.Image) {
+            if(!File.Exists(entry.Path))await Fetch(entry,false);
+            if(File.Exists(entry.Path))Launch(entry.Path);
+            return;
+        }
+        if(viewer?.DataContext==entry){viewer.Activate();return;}
+        viewer?.Close();
+        var open=viewer=new Viewer(this,entry);
+        open.Closed+=(_,_)=>{if(viewer==open)viewer=null;};
+        open.Show();
+        while(entry.Busy)await Task.Delay(150);
+        string note=entry.Note;
+        await Perform(entry,"预览失败，请重试",async(progress,token)=>{
+            byte[] bytes=entry.Data??entry.View??await Load(entry.Item,entry.Tall?"COPY":"PAGE",progress,token);
+            if(entry.Tall)entry.Data=bytes;else entry.View=bytes;
+            open.Picture.Source=await Task.Run(()=>Images.Decode(bytes,52000000))??throw new IOException("图片过大，请下载原图");
+            return note;
+        });
+    }
+
     async Task Gather(Batch batch,bool pdf) {
-        if(pdf&&File.Exists(batch.Pdf)){Process.Start(new ProcessStartInfo(batch.Pdf){UseShellExecute=true});return;}
+        if(pdf&&File.Exists(batch.Pdf)){Launch(batch.Pdf);return;}
         if(!pdf&&File.Exists(batch.Path)){Locate(batch.Path);return;}
         await Perform(batch,pdf?"合成失败，请重试":"下载失败，请重试",async(progress,token)=>{
             int count=batch.Parts.Count,step=0,lost=0;
@@ -455,4 +488,16 @@ partial class Notice : Window {
         if(items.Count==0)Close();
     }
     void Hide(object sender,RoutedEventArgs e)=>Close();
+}
+
+partial class Viewer : Window {
+    readonly long opened=Environment.TickCount64;
+    internal Viewer(Main main,Entry entry) {
+        Resources.MergedDictionaries.Add(main.Resources);
+        InitializeComponent();
+        DataContext=entry;
+        if(entry.Tall){Pane.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;Picture.MaxWidth=720;}
+        KeyDown+=(_,e)=>{if(e.Key==Key.Escape)Close();};
+        Pane.MouseLeftButtonUp+=(_,_)=>{if(Environment.TickCount64-opened>Forms.SystemInformation.DoubleClickTime)Close();};
+    }
 }

@@ -1,0 +1,19 @@
+<Window x:Class="QingDi.Viewer" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="预览" ShowInTaskbar="False" WindowStyle="None" AllowsTransparency="True" ResizeMode="NoResize" WindowState="Maximized" Background="#E0101817"
+ FontFamily="Microsoft YaHei UI" FontSize="14" Foreground="#183538">
+ <Grid>
+  <ScrollViewer x:Name="Pane" Background="Transparent" Padding="24,24,24,96" Focusable="False" VerticalScrollBarVisibility="Disabled">
+   <Image x:Name="Picture" Source="{Binding Thumb}" RenderOptions.BitmapScalingMode="HighQuality"/>
+  </ScrollViewer>
+  <Border Background="White" CornerRadius="14" Padding="18,11,14,11" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,24">
+   <StackPanel Orientation="Horizontal">
+    <TextBlock Text="{Binding Note}" MinWidth="130" VerticalAlignment="Center" Margin="0,0,18,0" Foreground="#4C6C68"/>
+    <StackPanel Orientation="Horizontal" Visibility="{Binding Idle,Converter={StaticResource Shown}}">
+     <Button Content="复制" Style="{StaticResource Primary}" Command="{Binding Copy}"/>
+     <Button Content="{Binding SaveText}" Margin="0" Command="{Binding Save}"/>
+    </StackPanel>
+    <Button Content="取消" Margin="0" Command="{Binding Cancel}" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
+   </StackPanel>
+  </Border>
+ </Grid>
+</Window>
