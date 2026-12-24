@@ -61,8 +61,10 @@ static class Bluetooth {
                         provider=await RfcommServiceProvider.CreateAsync(Service);
                         using var listener=new StreamSocketListener();
                         listener.ConnectionReceived+=async(_,e)=>{
-                            using var stream=new Duplex(e.Socket);
-                            await session(stream,await Name(e.Socket));
+                            try {
+                                using var stream=new Duplex(e.Socket);
+                                await session(stream,await Name(e.Socket));
+                            } catch(Exception){changed.TrySetResult();}
                         };
                         await listener.BindServiceNameAsync(provider.ServiceId.AsString(),SocketProtectionLevel.PlainSocket);
                         provider.StartAdvertising(listener,discoverable());
