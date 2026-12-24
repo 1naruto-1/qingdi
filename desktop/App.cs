@@ -86,13 +86,12 @@ sealed class Batch : Work {
     public string PdfText=>File.Exists(Pdf)?"打开 PDF":"合成 PDF";
     public ICommand Save {get;}
     public ICommand Merge {get;}
-    public Batch(Entry first,Func<Batch,bool,Task> gather) {
-        Parts.Add(first);
+    public Batch(Func<Batch,bool,Task> gather) {
         Save=new Act(()=>gather(this,false));
         Merge=new Act(()=>gather(this,true));
     }
     public void Add(Entry entry) {
-        Parts[^1].Batch=null;
+        if(Parts.Count>0)Parts[^1].Batch=null;
         Parts.Add(entry);
         entry.Batch=this;
         Note=$"这组 {Parts.Count} 张";
@@ -106,6 +105,7 @@ sealed class Entry : Work {
     public Item Item {get;}
     public string Name=>Item.Name;
     public string Kind {get;}
+    public string? Scan=>Name.StartsWith("扫描 ")&&Name.LastIndexOf('-') is >0 and var end?Name[..end]:null;
     public ImageSource? Thumb {get;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
@@ -193,7 +193,7 @@ partial class Main : Window {
             told=true;
         };
         Status("",false);
-        Helper.Watch(()=>Ui(()=>tray.ShowBalloonTip(3000,"轻递","QQ 文件提醒已开启，可以拔掉数据线",Forms.ToolTipIcon.None)));
+        Helper.Watch(()=>Ui(()=>tray.ShowBalloonTip(3000,"轻递","QQ 文件和扫描件提醒已开启，可以拔掉数据线",Forms.ToolTipIcon.None)));
         _=Bluetooth.Serve((s,name)=>link.Run(s,name,stop.Token),()=>!link.Paired,s=>Ui(()=>{problem=s;Status("",online);}),stop.Token);
     }
 
@@ -259,10 +259,12 @@ partial class Main : Window {
     void Add(Item item) {
         var entry=new Entry(item,Fetch);
         if(item.Image) {
-            if(latest!=null&&item.Id-latest.Item.Id<=180000&&(latest.Batch??new Batch(latest,Gather)) is {Open:true} batch) {
-                batch.Add(entry);
+            if(latest!=null&&item.Id-latest.Item.Id<=180000&&latest.Scan==entry.Scan&&latest.Batch is null or {Open:true}) {
+                if(latest!.Batch==null)new Batch(Gather).Add(latest);
+                latest.Batch!.Add(entry);
                 notices.Find(x=>x.DataContext==latest&&latest.Idle&&!x.IsMouseOver)?.Close();
             }
+            else if(entry.Scan!=null)new Batch(Gather).Add(entry);
             latest=entry;
         }
         entries.Insert(0,entry);
@@ -324,8 +326,8 @@ partial class Main : Window {
                 if(lost==count)throw new IOException("图片已不在手机上");
             }
             if(pdf) {
-                var first=DateTimeOffset.FromUnixTimeMilliseconds(batch.Parts[0].Item.Id).LocalDateTime;
-                batch.Pdf=await Store($"图片 {first:yyyy-MM-dd HHmm}.pdf",async file=>{
+                var first=batch.Parts[0];
+                batch.Pdf=await Store((first.Scan??$"图片 {DateTimeOffset.FromUnixTimeMilliseconds(first.Item.Id).LocalDateTime:yyyy-MM-dd HHmm}")+".pdf",async file=>{
                     var book=new Pdf(file);
                     await Each(async part=>book.Add(await Load(part.Item,"PAGE",Part,token)));
                     book.Finish();

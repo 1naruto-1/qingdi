@@ -223,8 +223,8 @@ public final class Home extends Activity {
             files.setVisibility(all ? View.GONE : View.VISIBLE);
             battery.setVisibility(free ? View.GONE : View.VISIBLE);
             setupBox.setVisibility(all && free ? View.GONE : View.VISIBLE);
-            qq.setText(Inbox.ready(Home.this) ? "QQ 收到的文件也会提醒。手机重启后，请用数据线连一次电脑。"
-                : "要提醒 QQ 收到的文件，请打开 USB 调试，用数据线连一次电脑。");
+            qq.setText(Inbox.ready(Home.this) ? "QQ 收到的文件和系统扫描的文档也会提醒。手机重启后，请用数据线连一次电脑。"
+                : "要提醒 QQ 收到的文件和系统扫描的文档，请打开 USB 调试，用数据线连一次电脑。");
             timer.postDelayed(this,500);
         }
     };
