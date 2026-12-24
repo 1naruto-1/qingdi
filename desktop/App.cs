@@ -28,8 +28,12 @@ static class Program {
         if(args is ["--check-ui"]) {
             _=new Application();
             var main=new Main();
-            var notice=new Notice(main,12,new Entry(new Item(1,'I',"test.png",1,[],[]),(_,_)=>Task.CompletedTask));
-            main.Measure(new Size(500,640));notice.Measure(new Size(381,300));
+            var notice=new Notice(main);
+            main.Measure(new Size(500,640));
+            foreach(string name in new[]{"test.png","test.pdf"}) {
+                notice.Add(new Entry(new Item(1,'F',name,1,[],[]),(_,_)=>Task.CompletedTask),12);
+                notice.Measure(new Size(420,600));
+            }
             return 0;
         }
         using var show=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\QingDi.Show",out bool first);
@@ -51,7 +55,6 @@ sealed class Act(Action run) : ICommand {
 
 abstract class Work : INotifyPropertyChanged {
     public event PropertyChangedEventHandler? PropertyChanged;
-    public event Action? Ended;
     long started;
     CancellationTokenSource? job;
     public string Note {get;protected set;}="";
@@ -75,7 +78,7 @@ abstract class Work : INotifyPropertyChanged {
         Note=$"{got*100/total}%"+(spent<800?"":left>=60?$"  ·  约 {left/60+1} 分钟":$"  ·  约 {left+1} 秒");
         Refresh();
     }
-    public void End(string note){job?.Dispose();job=null;Note=note;Refresh();Ended?.Invoke();}
+    public void End(string note){job?.Dispose();job=null;Note=note;Refresh();}
 }
 
 sealed class Batch : Work {
@@ -109,9 +112,11 @@ sealed class Entry : Work {
     public string? Scan=>Name.StartsWith("扫描 ")&&Name.LastIndexOf('-') is >0 and var end?Name[..end]:null;
     public ImageSource? Thumb {get;}
     public ImageSource? Icon {get;}
+    public long Due {get;set;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
     public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
+    public string SaveShort=>File.Exists(Path)?"打开":"下载";
     public ICommand Copy {get;}
     public ICommand Save {get;}
     public Entry(Item item,Func<Entry,bool,Task> fetch) {
@@ -174,7 +179,6 @@ static class Images {
 partial class Main : Window {
     [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
     readonly ObservableCollection<Entry> entries=[];
-    readonly List<Notice> notices=[];
     readonly CancellationTokenSource stop=new();
     readonly Drawing.Icon on=Images.Tray(true),off=Images.Tray(false);
     Forms.NotifyIcon? tray;
@@ -183,6 +187,7 @@ partial class Main : Window {
     readonly Settings settings=Settings.Load();
     bool online,told,paused;
     Entry? latest;
+    Notice? notice;
     string problem="",phone="";
 
     public Main() {
@@ -296,20 +301,12 @@ partial class Main : Window {
         entries.Insert(0,entry);
         if(entries.Count>60)entries.RemoveAt(60);
         if(paused||!settings.Wants(item)||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-item.Id>120000)return;
-        var n=new Notice(this,settings.Seconds,entry);
-        n.Closed+=(_,_)=>{notices.Remove(n);Arrange();};
-        n.SizeChanged+=(_,_)=>Arrange();
-        notices.Add(n);
-        n.Show();
-    }
-    void Arrange() {
-        var area=SystemParameters.WorkArea;
-        double right=area.Right-10,bottom=area.Bottom-8;
-        foreach(var n in Enumerable.Reverse(notices)) {
-            if(bottom-n.ActualHeight<area.Top){bottom=area.Bottom-8;right-=n.ActualWidth;}
-            n.Left=right-n.ActualWidth;
-            n.Top=bottom-=n.ActualHeight;
+        if(notice==null) {
+            notice=new Notice(this);
+            notice.Closed+=(_,_)=>notice=null;
         }
+        notice.Add(entry,settings.Seconds);
+        notice.Show();
     }
 
     async Task Perform(Work work,string failed,Func<Action<long,long>,CancellationToken,Task<string>> run) {
@@ -412,23 +409,50 @@ partial class Main : Window {
 }
 
 partial class Notice : Window {
-    readonly DispatcherTimer timer=new();
-    internal Notice(Main main,int seconds,Entry entry) {
-        timer.Interval=TimeSpan.FromSeconds(seconds);
+    readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromMilliseconds(250)};
+    readonly ObservableCollection<Entry> items=[];
+    readonly Main main;
+    int seconds;
+    internal Notice(Main main) {
+        this.main=main;
         InitializeComponent();
         Resources.MergedDictionaries.Add(main.Resources);
-        Card.ContentTemplate=(DataTemplate)main.FindResource("Card");
-        DataContext=entry;
-        var batch=entry.Batch;
-        timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle&&entry.Batch is not {Busy:true})Close();};
-        void Ended(){timer.Stop();timer.Interval=TimeSpan.FromSeconds(Math.Min(seconds,5));timer.Start();}
-        void Gathered(){if(entry.Batch==batch)Ended();}
-        entry.Ended+=Ended;
-        if(batch!=null)batch.Ended+=Gathered;
-        Closed+=(_,_)=>{timer.Stop();entry.Ended-=Ended;if(batch!=null)batch.Ended-=Gathered;};
+        List.ItemsSource=items;
+        List.ItemTemplate=(DataTemplate)main.FindResource("Card");
+        timer.Tick+=(_,_)=>Expire();
         timer.Start();
+        Closed+=(_,_)=>timer.Stop();
+        SizeChanged+=(_,_)=>{
+            var area=SystemParameters.WorkArea;
+            Left=area.Right-ActualWidth-10;
+            Top=area.Bottom-ActualHeight-8;
+        };
         Opacity=0;
         Loaded+=(_,_)=>BeginAnimation(OpacityProperty,new DoubleAnimation(1,TimeSpan.FromMilliseconds(160)));
+    }
+    static bool Busy(Entry entry)=>entry.Busy||entry.Batch is {Busy:true};
+    internal void Add(Entry entry,int seconds) {
+        this.seconds=seconds;
+        entry.Due=Environment.TickCount64+seconds*1000;
+        if(items.Count==5)items.Remove(items.FirstOrDefault(x=>!Busy(x))??items[0]);
+        items.Add(entry);
+        if(items.Count==2) {
+            List.ItemTemplate=(DataTemplate)main.FindResource("Row");
+            List.Margin=new Thickness(0,4,0,-5);
+            Head.Visibility=Visibility.Visible;
+            Width=420;
+        }
+        Head.Text=$"{items.Count} 个新文件";
+    }
+    void Expire() {
+        long now=Environment.TickCount64;
+        foreach(var entry in items.ToArray()) {
+            if(Busy(entry))entry.Due=now+Math.Min(seconds,5)*1000;
+            else if(IsMouseOver)entry.Due=Math.Max(entry.Due,now+3000);
+            else if(now>=entry.Due)items.Remove(entry);
+        }
+        Head.Text=$"{items.Count} 个新文件";
+        if(items.Count==0)Close();
     }
     void Hide(object sender,RoutedEventArgs e)=>Close();
 }
