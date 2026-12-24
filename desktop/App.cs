@@ -51,6 +51,7 @@ sealed class Act(Action run) : ICommand {
 
 abstract class Work : INotifyPropertyChanged {
     public event PropertyChangedEventHandler? PropertyChanged;
+    public event Action? Ended;
     long started;
     CancellationTokenSource? job;
     public string Note {get;protected set;}="";
@@ -74,7 +75,7 @@ abstract class Work : INotifyPropertyChanged {
         Note=$"{got*100/total}%"+(spent<800?"":left>=60?$"  ·  约 {left/60+1} 分钟":$"  ·  约 {left+1} 秒");
         Refresh();
     }
-    public void End(string note){job?.Dispose();job=null;Note=note;Refresh();}
+    public void End(string note){job?.Dispose();job=null;Note=note;Refresh();Ended?.Invoke();}
 }
 
 sealed class Batch : Work {
@@ -107,6 +108,7 @@ sealed class Entry : Work {
     public string Kind {get;}
     public string? Scan=>Name.StartsWith("扫描 ")&&Name.LastIndexOf('-') is >0 and var end?Name[..end]:null;
     public ImageSource? Thumb {get;}
+    public ImageSource? Icon {get;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
     public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
@@ -117,6 +119,8 @@ sealed class Entry : Work {
         Kind=item.Image?"图片":item.Kind=='V'?"视频":System.IO.Path.GetExtension(item.Name).TrimStart('.').ToUpperInvariant() is {Length:>0 and <6} ext?ext:"文件";
         Note=$"{DateTimeOffset.FromUnixTimeMilliseconds(item.Id).LocalDateTime:HH:mm}  ·  {Local.Size(item.Size)}";
         try{Thumb=Images.Decode(item.Thumb,2000000);}catch{}
+        if(Thumb==null)try{Icon=Images.Icon(item.Name);}catch{}
+        if(Thumb!=null||Icon!=null)Kind="";
         Copy=new Act(()=>fetch(this,true));
         Save=new Act(()=>fetch(this,false));
     }
@@ -131,6 +135,29 @@ static class Images {
         var bmp=new WriteableBitmap(new FormatConvertedBitmap(source,PixelFormats.Bgr32,null,0));
         bmp.Freeze();
         return bmp;
+    }
+    [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+    struct FileInfo {
+        public IntPtr Icon;public int Index;public uint Attributes;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr,SizeConst=80)] public string Type;
+    }
+    [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SHGetFileInfo(string path,uint attributes,ref FileInfo info,int size,uint flags);
+    [DllImport("shell32.dll",EntryPoint="#727",PreserveSig=false)] static extern void SHGetImageList(int size,in Guid id,out IntPtr list);
+    [DllImport("comctl32.dll")] static extern IntPtr ImageList_GetIcon(IntPtr list,int index,uint flags);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+    public static BitmapSource Icon(string name) {
+        const uint normal=0x80,index=0x4000,byName=0x10;
+        const int jumbo=4;
+        var info=new FileInfo();
+        SHGetFileInfo("x"+Path.GetExtension(name),normal,ref info,Marshal.SizeOf<FileInfo>(),index|byName);
+        SHGetImageList(jumbo,new("46EB5926-582E-4017-9FDF-E8998DAA0950"),out var list);
+        IntPtr icon=ImageList_GetIcon(list,info.Index,1);
+        try {
+            var bmp=System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(icon,Int32Rect.Empty,BitmapSizeOptions.FromEmptyOptions());
+            bmp.Freeze();
+            return bmp;
+        } finally{DestroyIcon(icon);Marshal.Release(list);}
     }
     public static Drawing.Icon Tray(bool online) {
         using var bmp=new Drawing.Bitmap(32,32);
@@ -262,7 +289,6 @@ partial class Main : Window {
             if(latest!=null&&item.Id-latest.Item.Id<=180000&&latest.Scan==entry.Scan&&latest.Batch is null or {Open:true}) {
                 if(latest!.Batch==null)new Batch(Gather).Add(latest);
                 latest.Batch!.Add(entry);
-                notices.Find(x=>x.DataContext==latest&&latest.Idle&&!x.IsMouseOver)?.Close();
             }
             else if(entry.Scan!=null)new Batch(Gather).Add(entry);
             latest=entry;
@@ -270,7 +296,6 @@ partial class Main : Window {
         entries.Insert(0,entry);
         if(entries.Count>60)entries.RemoveAt(60);
         if(paused||!settings.Wants(item)||DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()-item.Id>120000)return;
-        while(notices.Count>=3)notices[0].Close();
         var n=new Notice(this,settings.Seconds,entry);
         n.Closed+=(_,_)=>{notices.Remove(n);Arrange();};
         n.SizeChanged+=(_,_)=>Arrange();
@@ -279,8 +304,12 @@ partial class Main : Window {
     }
     void Arrange() {
         var area=SystemParameters.WorkArea;
-        double bottom=area.Bottom-8;
-        foreach(var n in Enumerable.Reverse(notices)){n.Left=area.Right-n.ActualWidth-10;n.Top=bottom-=n.ActualHeight;}
+        double right=area.Right-10,bottom=area.Bottom-8;
+        foreach(var n in Enumerable.Reverse(notices)) {
+            if(bottom-n.ActualHeight<area.Top){bottom=area.Bottom-8;right-=n.ActualWidth;}
+            n.Left=right-n.ActualWidth;
+            n.Top=bottom-=n.ActualHeight;
+        }
     }
 
     async Task Perform(Work work,string failed,Func<Action<long,long>,CancellationToken,Task<string>> run) {
@@ -391,11 +420,12 @@ partial class Notice : Window {
         Card.ContentTemplate=(DataTemplate)main.FindResource("Card");
         DataContext=entry;
         var batch=entry.Batch;
-        timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle&&batch is not {Busy:true})Close();};
-        void Changed(object? s,PropertyChangedEventArgs e){timer.Stop();timer.Interval=TimeSpan.FromSeconds(Math.Min(seconds,5));timer.Start();}
-        entry.PropertyChanged+=Changed;
-        if(batch!=null)batch.PropertyChanged+=Changed;
-        Closed+=(_,_)=>{timer.Stop();entry.PropertyChanged-=Changed;if(batch!=null)batch.PropertyChanged-=Changed;};
+        timer.Tick+=(_,_)=>{if(!IsMouseOver&&entry.Idle&&entry.Batch is not {Busy:true})Close();};
+        void Ended(){timer.Stop();timer.Interval=TimeSpan.FromSeconds(Math.Min(seconds,5));timer.Start();}
+        void Gathered(){if(entry.Batch==batch)Ended();}
+        entry.Ended+=Ended;
+        if(batch!=null)batch.Ended+=Gathered;
+        Closed+=(_,_)=>{timer.Stop();entry.Ended-=Ended;if(batch!=null)batch.Ended-=Gathered;};
         timer.Start();
         Opacity=0;
         Loaded+=(_,_)=>BeginAnimation(OpacityProperty,new DoubleAnimation(1,TimeSpan.FromMilliseconds(160)));

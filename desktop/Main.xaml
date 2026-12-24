@@ -65,7 +65,7 @@
    <StackPanel>
    <DockPanel>
     <Border Width="84" Height="84" Background="#EDF3F1" CornerRadius="9" Margin="0,0,13,0">
-     <Grid><TextBlock Text="{Binding Kind}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/></Grid>
+     <Grid><TextBlock Text="{Binding Kind}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="56" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
     </Border>
     <StackPanel VerticalAlignment="Center">
      <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
