@@ -117,7 +117,6 @@ sealed class Entry : Work {
     public long Due {get;set;}
     public string? Path {get;set;}
     public byte[]? Data {get;set;}
-    public byte[]? View {get;set;}
     public bool Tall=>Thumb!=null&&Thumb.Height>Thumb.Width*2.5;
     public string LookText=>Item.Image?"预览":File.Exists(Path)?"打开":"下载并打开";
     public string SaveText=>File.Exists(Path)?"打开位置":Item.Image?"下载原图":"下载";
@@ -338,8 +337,7 @@ partial class Main : Window {
         await Perform(entry,copy?"复制失败，请重试":"下载失败，请重试",async(progress,token)=>{
             if(copy&&entry.Item.Image) {
                 bool fetched=entry.Data==null;
-                if(fetched)entry.Data=await Load(entry.Item,"COPY",progress,token);
-                var picture=await Task.Run(()=>Images.Decode(entry.Data!,52000000))??throw new IOException("图片过大，请下载原图");
+                var picture=await Picture(entry,progress,token);
                 if(fetched&&GetClipboardSequenceNumber()!=before)throw new IOException("剪贴板有新内容，再点一次即可复制");
                 await ToClipboard(()=>Clipboard.SetImage(picture));
             } else {
@@ -364,9 +362,7 @@ partial class Main : Window {
         while(entry.Busy)await Task.Delay(150);
         string note=entry.Note;
         await Perform(entry,"预览失败，请重试",async(progress,token)=>{
-            byte[] bytes=entry.Data??entry.View??await Load(entry.Item,entry.Tall?"COPY":"PAGE",progress,token);
-            if(entry.Tall)entry.Data=bytes;else entry.View=bytes;
-            open.Picture.Source=await Task.Run(()=>Images.Decode(bytes,52000000))??throw new IOException("图片过大，请下载原图");
+            open.Picture.Source=await Picture(entry,progress,token);
             return note;
         });
     }
@@ -402,6 +398,11 @@ partial class Main : Window {
             }
             return (pdf?"已合成 ":"已保存 ")+$"{count-lost} 张"+(lost>0?$"，{lost} 张已不在手机上":"");
         });
+    }
+
+    async Task<BitmapSource> Picture(Entry entry,Action<long,long> progress,CancellationToken token) {
+        entry.Data??=await Load(entry.Item,entry.Tall?"COPY":"PAGE",progress,token);
+        return await Task.Run(()=>Images.Decode(entry.Data,52000000))??throw new IOException("图片过大，请下载原图");
     }
 
     async Task<byte[]> Load(Item item,string mode,Action<long,long> progress,CancellationToken token) {
