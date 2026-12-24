@@ -57,7 +57,7 @@ Console.WriteLine("PASS original image intact while a new preview arrives");
 Check((await Get(link,44)).SequenceEqual(archive),"fallback bytes");
 Console.WriteLine("PASS unreachable LAN falls back to the main channel");
 Check((await Get(link,42,"PAGE")).SequenceEqual(File.ReadAllBytes("preview")),"page bytes");
-Console.WriteLine("PASS reduced page for PDF");
+Console.WriteLine("PASS reduced image for copying");
 try{await Get(link,45);Check(false,"missing file accepted");}catch(FileNotFoundException e){Check(e.Message.Contains("不在"),e.Message);}
 Console.WriteLine("PASS deleted file reported");
 
@@ -103,23 +103,3 @@ Check(one!=two&&File.ReadAllText(one)=="1"&&Path.GetExtension(two)==".pdf","over
 Check(Path.GetDirectoryName(Save("3",@"..\..\x.txt"))==dir&&Path.GetFileName(Save("4","CON.txt"))=="_CON.txt","unsafe name");
 Check(!Local.IsPrivate(IPAddress.Parse("1.1.1.1"))&&Local.IsPrivate(IPAddress.Parse("192.168.137.3")),"LAN only");
 Console.WriteLine("PASS file names and address checks");
-
-byte[] Photo(int w,int h) {
-    var jpeg=new System.Windows.Media.Imaging.JpegBitmapEncoder();
-    jpeg.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(System.Windows.Media.Imaging.BitmapSource.Create(w,h,96,96,System.Windows.Media.PixelFormats.Bgr24,null,Enumerable.Range(0,w*h*3).Select(n=>(byte)(n/w)).ToArray(),w*3)));
-    using var data=new MemoryStream();
-    jpeg.Save(data);
-    return data.ToArray();
-}
-using(var data=new MemoryStream()) {
-    var pdf=new Pdf(data);
-    pdf.Add(Photo(300,400));pdf.Add(Photo(640,320));
-    pdf.Finish();
-    File.WriteAllBytes(Path.Combine(dir,"check.pdf"),data.ToArray());
-    string text=System.Text.Encoding.Latin1.GetString(data.ToArray());
-    var lines=text[int.Parse(text.Split("startxref\n")[1].Split('\n')[0])..].Split('\n');
-    Check(lines[0]=="xref"&&lines[1]=="0 9","xref position");
-    for(int i=1;i<9;i++)Check(text[int.Parse(lines[2+i][..10])..].StartsWith($"{i} 0 obj\n"),"xref entry "+i);
-    Check(text.Contains("/Count 2/Kids[3 0 R 6 0 R]")&&text.Contains("/MediaBox[0 0 631.50 842.00]")&&text.Contains("/MediaBox[0 0 842.00 421.00]"),"pdf pages");
-}
-Console.WriteLine("PASS photos merged into a PDF");

@@ -61,47 +61,24 @@
   <Style x:Key="Heading" TargetType="TextBlock">
    <Setter Property="Foreground" Value="#6B827E"/><Setter Property="FontSize" Value="12"/><Setter Property="Margin" Value="4,6,0,7"/>
   </Style>
-  <Style x:Key="Bar" TargetType="ContentControl">
-   <Setter Property="Content" Value="{Binding Batch}"/><Setter Property="Focusable" Value="False"/>
-   <Setter Property="ContentTemplate"><Setter.Value><DataTemplate>
-    <Border BorderBrush="#E3EDEA" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,11,0,0">
-     <StackPanel>
-      <DockPanel>
-       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Visibility="{Binding Idle,Converter={StaticResource Shown}}">
-        <Button Content="{Binding SaveText}" Padding="12,6" Command="{Binding Save}"/>
-        <Button Content="{Binding PdfText}" Padding="12,6" Margin="0" Command="{Binding Merge}"/>
-       </StackPanel>
-       <Button Content="取消" DockPanel.Dock="Right" Padding="12,6" Margin="0" Command="{Binding Cancel}" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
-       <TextBlock Text="{Binding Note}" ToolTip="{Binding Note}" VerticalAlignment="Center" FontSize="13" Foreground="#4C6C68" TextTrimming="CharacterEllipsis"/>
-      </DockPanel>
-      <ProgressBar Value="{Binding Progress,Mode=OneWay}" Maximum="1" Margin="0,10,0,0" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
-     </StackPanel>
-    </Border>
-   </DataTemplate></Setter.Value></Setter>
-   <Style.Triggers><DataTrigger Binding="{Binding Batch}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
-  </Style>
   <DataTemplate x:Key="Row">
-   <StackPanel Margin="0,5">
-    <DockPanel>
-     <Button Width="50" Height="50" Background="#EDF3F1" Padding="0" Margin="0,0,11,0" Command="{Binding Look}" ToolTip="{Binding LookText}">
-      <Grid><TextBlock Text="{Binding Kind}" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="34" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
-     </Button>
-     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center" Visibility="{Binding Idle,Converter={StaticResource Shown}}">
-      <Button Content="复制" Style="{StaticResource Primary}" FontSize="13" Padding="11,6" Margin="0,0,6,0" Command="{Binding Copy}"/>
-      <Button Content="{Binding SaveShort}" FontSize="13" Padding="11,6" Margin="0" Command="{Binding Save}"/>
-     </StackPanel>
-     <Button Content="取消" DockPanel.Dock="Right" FontSize="13" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" Command="{Binding Cancel}" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
-     <StackPanel VerticalAlignment="Center">
-      <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-      <TextBlock Text="{Binding Note}" ToolTip="{Binding Note}" Margin="0,3,0,0" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="#5F7C77"/>
-      <ProgressBar Value="{Binding Progress,Mode=OneWay}" Maximum="1" Margin="0,5,0,0" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
-     </StackPanel>
-    </DockPanel>
-    <ContentControl Style="{StaticResource Bar}"/>
-   </StackPanel>
+   <DockPanel Margin="0,5">
+    <Button Width="50" Height="50" Background="#EDF3F1" Padding="0" Margin="0,0,11,0" Command="{Binding Look}" ToolTip="{Binding LookText}">
+     <Grid><TextBlock Text="{Binding Kind}" FontSize="11" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="34" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
+    </Button>
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0" VerticalAlignment="Center" Visibility="{Binding Idle,Converter={StaticResource Shown}}">
+     <Button Content="复制" Style="{StaticResource Primary}" FontSize="13" Padding="11,6" Margin="0,0,6,0" Command="{Binding Copy}"/>
+     <Button Content="{Binding SaveShort}" FontSize="13" Padding="11,6" Margin="0" Command="{Binding Save}"/>
+    </StackPanel>
+    <Button Content="取消" DockPanel.Dock="Right" FontSize="13" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" Command="{Binding Cancel}" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
+    <StackPanel VerticalAlignment="Center">
+     <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+     <TextBlock Text="{Binding Note}" ToolTip="{Binding Note}" Margin="0,3,0,0" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="#5F7C77"/>
+     <ProgressBar Value="{Binding Progress,Mode=OneWay}" Maximum="1" Margin="0,5,0,0" Visibility="{Binding Busy,Converter={StaticResource Shown}}"/>
+    </StackPanel>
+   </DockPanel>
   </DataTemplate>
   <DataTemplate x:Key="Card">
-   <StackPanel>
    <DockPanel>
     <Button Width="84" Height="84" Background="#EDF3F1" Padding="0" Margin="0,0,13,0" Command="{Binding Look}" ToolTip="{Binding LookText}">
      <Grid><TextBlock Text="{Binding Kind}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="#5F7C77"/><Image Source="{Binding Thumb}" Stretch="Uniform"/><Image Source="{Binding Icon}" Width="56" RenderOptions.BitmapScalingMode="HighQuality"/></Grid>
@@ -119,8 +96,6 @@
      </DockPanel>
     </StackPanel>
    </DockPanel>
-   <ContentControl Style="{StaticResource Bar}"/>
-   </StackPanel>
   </DataTemplate>
  </Window.Resources>
  <DockPanel Margin="20,16,20,0">
